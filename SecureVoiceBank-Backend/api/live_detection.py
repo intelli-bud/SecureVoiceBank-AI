@@ -1,7 +1,9 @@
+import asyncio
 from pathlib import Path
 import tempfile
 
 import numpy as np
+import soundfile as sf
 import torch
 
 from fastapi import APIRouter, UploadFile, File, HTTPException
@@ -14,41 +16,31 @@ from models.shared import detector
 
 router = APIRouter()
 
+MAX_LIVE_CHUNK_BYTES = 20 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
-@router.post("/live-detect")
-async def live_detect(file: UploadFile = File(...)):
 
-    if not file.filename:
-        raise HTTPException(
-            status_code=400,
-            detail="No audio chunk provided."
-        )
-
-    input_suffix = Path(file.filename).suffix or ".webm"
-
-    temp_input = tempfile.NamedTemporaryFile(
-        suffix=input_suffix,
-        delete=False
-    )
-
-    input_path = temp_input.name
+def _process_live_detection(input_path: str, input_suffix: str):
     wav_path = None
-
     try:
-        contents = await file.read()
-
-        temp_input.write(contents)
-        temp_input.close()
-
-        # --------------------------------------------------
-        # Convert browser audio → 16 kHz mono WAV
-        # --------------------------------------------------
-        wav_path = convert_to_wav(input_path)
-
-        # --------------------------------------------------
-        # Load waveform
-        # --------------------------------------------------
-        audio, sample_rate = load_audio(wav_path)
+        # Fast path for browser-generated PCM WAV chunks (avoids spawning ffmpeg every 4s).
+        try:
+            if input_suffix.lower() == ".wav":
+                try:
+                    sf.info(input_path)
+                    audio, sample_rate = load_audio(input_path)
+                except Exception:
+                    wav_path = convert_to_wav(input_path)
+                    audio, sample_rate = load_audio(wav_path)
+            else:
+                wav_path = convert_to_wav(input_path)
+                audio, sample_rate = load_audio(wav_path)
+        except Exception as decode_error:
+            print("LIVE AUDIO DECODE ERROR:", decode_error)
+            raise HTTPException(
+                status_code=400,
+                detail="Could not decode live audio chunk.",
+            ) from decode_error
 
         if len(audio) == 0:
             raise HTTPException(
@@ -126,6 +118,56 @@ async def live_detect(file: UploadFile = File(...)):
             "sample_rate": sample_rate,
             "detection": detection
         }
+    finally:
+        if wav_path:
+            Path(wav_path).unlink(missing_ok=True)
+
+
+@router.post("/live-detect")
+async def live_detect(file: UploadFile = File(...)):
+
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="No audio chunk provided."
+        )
+
+    input_suffix = Path(file.filename).suffix or ".webm"
+
+    temp_input = tempfile.NamedTemporaryFile(
+        suffix=input_suffix,
+        delete=False
+    )
+
+    input_path = temp_input.name
+
+    try:
+        total_bytes = 0
+        while True:
+            chunk = await file.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_LIVE_CHUNK_BYTES:
+                temp_input.close()
+                raise HTTPException(
+                    status_code=413,
+                    detail="Audio chunk exceeds maximum supported size (20 MB)."
+                )
+            temp_input.write(chunk)
+
+        temp_input.close()
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Audio chunk is empty."
+            )
+
+        return await asyncio.to_thread(
+            _process_live_detection,
+            input_path,
+            input_suffix,
+        )
 
     except HTTPException:
         raise
@@ -135,11 +177,10 @@ async def live_detect(file: UploadFile = File(...)):
 
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail="Live voice analysis failed due to an internal processing error."
         )
 
     finally:
+        if not temp_input.closed:
+            temp_input.close()
         Path(input_path).unlink(missing_ok=True)
-
-        if wav_path:
-            Path(wav_path).unlink(missing_ok=True)

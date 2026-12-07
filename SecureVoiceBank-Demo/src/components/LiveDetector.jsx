@@ -4,6 +4,12 @@ import {
     isHistoryAutoSaveEnabled,
     isConfidenceVisible,
 } from "../utils/history";
+import { getApiUrl } from "../utils/api";
+import {
+    requestMicrophoneStream,
+    formatMicrophoneError,
+} from "../utils/microphone";
+import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
     Mic,
     MicOff,
@@ -13,10 +19,11 @@ import {
     LoaderCircle,
 } from "lucide-react";
 
-function LiveDetector() {
+function LiveDetector({ embedded = false } = {}) {
     const [isRecording, setIsRecording] = useState(false);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [error, setError] = useState(null);
+    const [errorDetails, setErrorDetails] = useState(null);
     const [audioLevel, setAudioLevel] = useState(0);
     const [detectionResult, setDetectionResult] = useState(null);
     const [detectionHistory, setDetectionHistory] = useState([]);
@@ -57,6 +64,7 @@ function LiveDetector() {
     const startRecording = async () => {
         try {
             setError(null);
+            setErrorDetails(null);
             setDetectionResult(null);
             setDetectionHistory([]);
 
@@ -72,20 +80,12 @@ function LiveDetector() {
                 sessionFinalizeTimerRef.current = null;
             }
 
-            const stream =
-                await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                        channelCount: 1,
-                        echoCancellation: false,
-                        noiseSuppression: false,
-                        autoGainControl: false,
-                    },
-                });
+            const stream = await requestMicrophoneStream();
 
             const audioTrack = stream.getAudioTracks()[0];
 
-            console.log("SecureVoiceBank MIC SETTINGS:", audioTrack.getSettings());
-            console.log("SecureVoiceBank MIC CAPABILITIES:", audioTrack.getCapabilities());
+            console.log("SecureVoiceBank MIC SETTINGS:", audioTrack?.getSettings?.());
+            console.log("SecureVoiceBank MIC CAPABILITIES:", audioTrack?.getCapabilities?.());
 
             streamRef.current = stream;
             recordingActiveRef.current = true;
@@ -95,6 +95,9 @@ function LiveDetector() {
             // ------------------------------------------------
 
             const audioContext = new AudioContext();
+            if (audioContext.state === "suspended") {
+                await audioContext.resume();
+            }
 
             audioContextRef.current = audioContext;
 
@@ -110,12 +113,12 @@ function LiveDetector() {
 
             analyserRef.current = analyser;
 
+            // Start raw PCM capture through AudioWorklet
+            await startPCMRecording(stream);
+
             updateAudioLevel();
 
             setIsRecording(true);
-
-            // Start raw PCM capture through AudioWorklet
-            await startPCMRecording(stream);
 
             console.log(
                 "Live microphone recording started."
@@ -126,9 +129,20 @@ function LiveDetector() {
                 err
             );
 
-            setError(
-                "Microphone access was denied or could not be started."
-            );
+            recordingActiveRef.current = false;
+            if (streamRef.current) {
+                streamRef.current.getTracks().forEach((t) => t.stop());
+                streamRef.current = null;
+            }
+            if (audioContextRef.current) {
+                audioContextRef.current.close().catch(() => {});
+                audioContextRef.current = null;
+            }
+            setIsRecording(false);
+
+            const formatted = formatMicrophoneError(err);
+            setError(formatted.message);
+            setErrorDetails(formatted.technicalDetails);
         }
     };
 
@@ -229,7 +243,7 @@ function LiveDetector() {
         }
 
         await audioContext.audioWorklet.addModule(
-            "/src/pcm-recorder-worklet.js"
+            pcmWorkletUrl
         );
 
         const source =
@@ -394,7 +408,7 @@ function LiveDetector() {
 
             const response =
                 await fetch(
-                    "https://unsubscribe-geology-smtp-christ.trycloudflare.com/api/live-detect",
+                    getApiUrl("/api/live-detect"),
                     {
                         method: "POST",
                         body: formData,
@@ -945,9 +959,15 @@ function LiveDetector() {
                         LIVE AUDIO ANALYSIS
                     </div>
 
-                    <h1>
-                        Direct Voice Detection
-                    </h1>
+                    {embedded ? (
+                        <h2>
+                            Direct Voice Detection
+                        </h2>
+                    ) : (
+                        <h1>
+                            Direct Voice Detection
+                        </h1>
+                    )}
 
                     <p>
                         Speak naturally into your
@@ -1098,13 +1118,21 @@ function LiveDetector() {
 
                     {error && (
 
-                        <div className="live-error">
+                        <div className="live-error" role="alert">
 
                             <ShieldAlert size={18} />
 
-                            <span>
-                                {error}
-                            </span>
+                            <div className="error-message-body">
+                                <span>
+                                    {error}
+                                </span>
+                                {errorDetails && (
+                                    <details className="error-technical-details" data-testid="live-error-details">
+                                        <summary>Technical details</summary>
+                                        <code>{errorDetails}</code>
+                                    </details>
+                                )}
+                            </div>
 
                         </div>
 

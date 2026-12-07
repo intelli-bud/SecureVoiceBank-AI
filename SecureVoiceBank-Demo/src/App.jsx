@@ -27,7 +27,10 @@ function App() {
 
     const [authPage, setAuthPage] = useState("login");
 
-    const [currentPage, setCurrentPage] = useState("Dashboard");
+    const [currentPage, setCurrentPage] = useState(() => {
+        const params = new URLSearchParams(window.location.search);
+        return params.get("room") ? "VoIP Monitor" : "Dashboard";
+    });
     const [sidebarOpen, setSidebarOpen] = useState(false);
 
     const [history, setHistory] = useState([]);
@@ -174,9 +177,9 @@ function App() {
                                     NEW ANALYSIS
                                 </div>
 
-                                <h2>
+                                <h1 className="analyzer-page-title">
                                     Analyze a voice recording
-                                </h2>
+                                </h1>
 
                                 <p>
                                     Upload an audio file to inspect its

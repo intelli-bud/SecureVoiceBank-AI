@@ -9,6 +9,7 @@ import {
 
 import AudioAnalyzer from "../components/AudioAnalyzer";
 import LiveDetector from "../components/LiveDetector";
+import { getApiUrl } from "../utils/api";
 
 function formatProbability(value) {
     const number = Number(value);
@@ -17,11 +18,7 @@ function formatProbability(value) {
         return "—";
     }
 
-    const percentage = number <= 1
-        ? number * 100
-        : number;
-
-    return `${Math.min(percentage, 100).toFixed(1)}%`;
+    return `${Math.max(0, Math.min(number, 100)).toFixed(1)}%`;
 }
 
 function formatRelativeTime(timestamp) {
@@ -189,7 +186,7 @@ function Dashboard({ history }) {
         const checkBackend = async () => {
             try {
                 const response = await fetch(
-                    "https://unsubscribe-geology-smtp-christ.trycloudflare.com/api/health",
+                    getApiUrl("/api/health"),
                     {
                         method: "GET",
                         cache: "no-store",
@@ -524,7 +521,7 @@ function Dashboard({ history }) {
                                         <AudioAnalyzer />
                                     </section>
                                     <section className="analyzer-card">
-                                        <LiveDetector />
+                                        <LiveDetector embedded />
                                     </section>
                                 </section>
                             </div>

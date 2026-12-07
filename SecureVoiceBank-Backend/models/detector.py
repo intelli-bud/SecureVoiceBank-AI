@@ -1,3 +1,5 @@
+import threading
+
 import numpy as np
 import torch
 from huggingface_hub import snapshot_download
@@ -54,12 +56,18 @@ class VoiceDetector:
             print("CUDA not available. Using CPU.")
 
         # ----------------------------------------------------
-        # Download / locate model
+        # Download / locate model (prefer local cache first)
         # ----------------------------------------------------
 
         print("Checking DF-Arena 1B model...")
 
-        self.model_path = snapshot_download(repo_id=MODEL_ID)
+        try:
+            self.model_path = snapshot_download(
+                repo_id=MODEL_ID,
+                local_files_only=True,
+            )
+        except Exception:
+            self.model_path = snapshot_download(repo_id=MODEL_ID)
 
         print(f"Model path: {self.model_path}")
 
@@ -76,6 +84,20 @@ class VoiceDetector:
             device=self.device,
         )
 
+        self._infer_lock = threading.Lock()
+
+        # Run a single warmup pass so the first user request
+        # does not pay one-time CUDA kernel initialization cost.
+        if self.device.startswith("cuda"):
+            try:
+                warmup_audio = np.zeros(WINDOW_SAMPLES, dtype=np.float32)
+                with self._infer_lock, torch.inference_mode():
+                    self.detector(warmup_audio)
+                torch.cuda.synchronize()
+                print("DF-Arena 1B GPU warmup complete.")
+            except Exception as warmup_error:
+                print(f"DF-Arena 1B GPU warmup skipped: {warmup_error}")
+
         print("DF-Arena 1B loaded successfully.")
         print(f"Model device: {self.device}")
 
@@ -85,7 +107,8 @@ class VoiceDetector:
 
     def _analyze_window(self, audio_window):
 
-        result = self.detector(audio_window)
+        with self._infer_lock, torch.inference_mode():
+            result = self.detector(audio_window)
 
         # ----------------------------------------------------
         # Extract probabilities

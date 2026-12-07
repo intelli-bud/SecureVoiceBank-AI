@@ -1,6 +1,20 @@
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
+
+
+def _resolve_ffmpeg() -> str:
+    ffmpeg_path = shutil.which("ffmpeg")
+    if ffmpeg_path:
+        return ffmpeg_path
+
+    env_ffmpeg = Path(sys.executable).resolve().parent / "ffmpeg"
+    if env_ffmpeg.exists():
+        return str(env_ffmpeg)
+
+    return "ffmpeg"
 
 
 def convert_to_wav(input_path: str) -> str:
@@ -22,7 +36,10 @@ def convert_to_wav(input_path: str) -> str:
     output_file.close()
 
     command = [
-        "ffmpeg",
+        _resolve_ffmpeg(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
         "-y",
         "-i",
         str(input_path),
@@ -35,11 +52,21 @@ def convert_to_wav(input_path: str) -> str:
         output_path,
     ]
 
-    subprocess.run(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=True,
-    )
+    try:
+        subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        Path(output_path).unlink(missing_ok=True)
+        stderr_text = (error.stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(
+            f"ffmpeg audio conversion failed: {stderr_text or error}"
+        ) from error
+    except Exception:
+        Path(output_path).unlink(missing_ok=True)
+        raise
 
     return output_path

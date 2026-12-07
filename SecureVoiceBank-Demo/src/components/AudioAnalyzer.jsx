@@ -5,6 +5,7 @@ import {
     isHistoryAutoSaveEnabled,
     isConfidenceVisible,
 } from "../utils/history";
+import { getApiUrl } from "../utils/api";
 import {
     Upload,
     Play,
@@ -31,6 +32,7 @@ function AudioAnalyzer() {
     const [duration, setDuration] = useState(0);
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [analysisResult, setAnalysisResult] = useState(null);
+    const [notice, setNotice] = useState(null);
     const [error, setError] = useState(null);
 
 
@@ -74,7 +76,13 @@ function AudioAnalyzer() {
         waveSurferRef.current = wavesurfer;
 
 
-        wavesurfer.load(audioUrl);
+        wavesurfer.on("error", () => {
+            // Invalid/corrupted files are handled cleanly when Analyze Voice is invoked.
+        });
+
+        Promise.resolve(wavesurfer.load(audioUrl)).catch(() => {
+            // Suppress unhandled rejection for unreadable audio previews.
+        });
 
 
         wavesurfer.on("ready", (audioDuration) => {
@@ -183,6 +191,7 @@ function AudioAnalyzer() {
 
         setIsPlaying(false);
         setAnalysisResult(null);
+        setNotice(null);
         setError(null);
 
     };
@@ -242,11 +251,12 @@ function AudioAnalyzer() {
      ========================================================== */
 
     const analyzeAudio = async () => {
-        if (!audioFile) {
+        if (!audioFile || isAnalyzing) {
             return;
         }
 
         setIsAnalyzing(true);
+        setNotice(null);
         setError(null);
         setAnalysisResult(null);
 
@@ -259,19 +269,24 @@ function AudioAnalyzer() {
             );
 
             const response = await fetch(
-                "https://unsubscribe-geology-smtp-christ.trycloudflare.com/api/detect",
+                getApiUrl("/api/detect"),
                 {
                     method: "POST",
                     body: formData,
                 }
             );
 
-            const data = await response.json();
+            let data = {};
+            try {
+                data = await response.json();
+            } catch {
+                data = {};
+            }
 
             if (!response.ok) {
                 throw new Error(
                     data.detail ||
-                    "Voice analysis failed."
+                    `Voice analysis failed (HTTP ${response.status}).`
                 );
             }
 
@@ -282,7 +297,7 @@ function AudioAnalyzer() {
             ) {
                 setAnalysisResult(null);
 
-                setError(
+                setNotice(
                     data.message ||
                     "No usable speech was detected in this audio file."
                 );
@@ -366,6 +381,9 @@ function AudioAnalyzer() {
         setDuration(0);
 
         setIsPlaying(false);
+        setAnalysisResult(null);
+        setNotice(null);
+        setError(null);
 
     };
 
@@ -604,9 +622,11 @@ function AudioAnalyzer() {
 
 
                         <button
+                            type="button"
                             className="icon-button"
                             onClick={resetAudio}
                             title="Remove audio"
+                            aria-label="Remove audio"
                         >
 
                             <X size={17} />
@@ -695,8 +715,10 @@ function AudioAnalyzer() {
                         <div className="audio-left-controls">
 
                             <button
+                                type="button"
                                 className="play-button"
                                 onClick={togglePlayback}
+                                aria-label={isPlaying ? "Pause audio" : "Play audio"}
                             >
 
                                 {isPlaying ? (
@@ -770,9 +792,25 @@ function AudioAnalyzer() {
 
                     {/* ANALYZE BUTTON */}
 
+                    {notice && (
+
+                        <div className="analysis-notice" role="status" data-testid="analysis-notice">
+
+                            <strong>
+                                No speech analyzed
+                            </strong>
+
+                            <span>
+                                {notice}
+                            </span>
+
+                        </div>
+
+                    )}
+
                     {error && (
 
-                        <div className="analysis-error">
+                        <div className="analysis-error" role="alert">
 
                             <strong>
                                 Analysis failed

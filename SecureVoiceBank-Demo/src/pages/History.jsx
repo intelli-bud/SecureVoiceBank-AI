@@ -76,7 +76,23 @@ function History() {
 
     useEffect(() => {
 
-        setHistory(getHistory());
+        const refreshHistory = () => {
+            setHistory(getHistory());
+        };
+
+        refreshHistory();
+
+        window.addEventListener(
+            "securevoicebank-history-updated",
+            refreshHistory
+        );
+
+        return () => {
+            window.removeEventListener(
+                "securevoicebank-history-updated",
+                refreshHistory
+            );
+        };
 
     }, []);
 

@@ -1,7 +1,9 @@
+import asyncio
 from pathlib import Path
 import tempfile
 
 import numpy as np
+import soundfile as sf
 import torch
 from fastapi import APIRouter, UploadFile, File, HTTPException
 
@@ -13,31 +15,34 @@ from models.shared import detector
 
 router = APIRouter()
 
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
-@router.post("/detect")
-async def detect_voice(file: UploadFile = File(...)):
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No audio file provided.")
 
-    input_suffix = Path(file.filename).suffix or ".webm"
-
-    temp_input = tempfile.NamedTemporaryFile(
-        suffix=input_suffix,
-        delete=False
-    )
-
-    input_path = temp_input.name
+def _process_upload_detection(input_path: str, input_suffix: str, filename: str):
     wav_path = None
-
     try:
-        contents = await file.read()
-        temp_input.write(contents)
-        temp_input.close()
-
-        # Convert uploaded audio to mono 16 kHz WAV
-        wav_path = convert_to_wav(input_path)
-
-        audio, sample_rate = load_audio(wav_path)
+        # Fast path for standard WAV files without spawning ffmpeg.
+        try:
+            if input_suffix.lower() == ".wav":
+                try:
+                    sf.info(input_path)
+                    audio, sample_rate = load_audio(input_path)
+                except Exception:
+                    wav_path = convert_to_wav(input_path)
+                    audio, sample_rate = load_audio(wav_path)
+            else:
+                wav_path = convert_to_wav(input_path)
+                audio, sample_rate = load_audio(wav_path)
+        except Exception as decode_error:
+            print("UPLOAD AUDIO DECODE ERROR:", decode_error)
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Could not decode audio file. Please upload a valid, "
+                    "uncorrupted WAV, MP3, M4A, FLAC, OGG, or AAC recording."
+                ),
+            ) from decode_error
 
         if len(audio) == 0:
             raise HTTPException(
@@ -53,7 +58,7 @@ async def detect_voice(file: UploadFile = File(...)):
         if not speech_segments:
             return {
                 "success": True,
-                "filename": file.filename,
+                "filename": filename,
                 "duration": round(len(audio) / sample_rate, 2),
                 "sample_rate": sample_rate,
                 "speech_detected": False,
@@ -73,7 +78,7 @@ async def detect_voice(file: UploadFile = File(...)):
         if not speech_parts:
             return {
                 "success": True,
-                "filename": file.filename,
+                "filename": filename,
                 "duration": round(len(audio) / sample_rate, 2),
                 "sample_rate": sample_rate,
                 "speech_detected": False,
@@ -86,7 +91,7 @@ async def detect_voice(file: UploadFile = File(...)):
         if len(speech_audio) < sample_rate:
             return {
                 "success": True,
-                "filename": file.filename,
+                "filename": filename,
                 "duration": round(len(audio) / sample_rate, 2),
                 "sample_rate": sample_rate,
                 "speech_detected": False,
@@ -100,13 +105,60 @@ async def detect_voice(file: UploadFile = File(...)):
 
         return {
             "success": True,
-            "filename": file.filename,
+            "filename": filename,
             "duration": round(len(audio) / sample_rate, 2),
             "speech_duration": round(speech_duration, 2),
             "sample_rate": sample_rate,
             "speech_detected": True,
             "detection": detection
         }
+    finally:
+        if wav_path:
+            Path(wav_path).unlink(missing_ok=True)
+
+
+@router.post("/detect")
+async def detect_voice(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No audio file provided.")
+
+    input_suffix = Path(file.filename).suffix or ".webm"
+
+    temp_input = tempfile.NamedTemporaryFile(
+        suffix=input_suffix,
+        delete=False
+    )
+
+    input_path = temp_input.name
+
+    try:
+        total_bytes = 0
+        while True:
+            chunk = await file.read(UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                temp_input.close()
+                raise HTTPException(
+                    status_code=413,
+                    detail="Audio file is too large. Maximum supported file size is 20 MB."
+                )
+            temp_input.write(chunk)
+
+        temp_input.close()
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Audio file is empty."
+            )
+
+        return await asyncio.to_thread(
+            _process_upload_detection,
+            input_path,
+            input_suffix,
+            file.filename,
+        )
 
     except HTTPException:
         raise
@@ -115,11 +167,10 @@ async def detect_voice(file: UploadFile = File(...)):
         print("UPLOAD DETECTION ERROR:", error)
         raise HTTPException(
             status_code=500,
-            detail=str(error)
+            detail="Voice analysis failed due to an internal processing error."
         )
 
     finally:
+        if not temp_input.closed:
+            temp_input.close()
         Path(input_path).unlink(missing_ok=True)
-
-        if wav_path:
-            Path(wav_path).unlink(missing_ok=True)

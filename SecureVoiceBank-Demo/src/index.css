@@ -8243,3 +8243,217 @@ label,
         align-items: flex-start;
     }
 }
+
+
+/* VoIP Lobby, Privacy Consent, Fallback Notices, and Dev Diagnostics */
+.voip-consent-box {
+    margin: 0 0 18px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    border: 1px solid rgba(120, 252, 214, 0.2);
+    background: rgba(120, 252, 214, 0.05);
+    font-size: 13px;
+}
+
+.voip-consent-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--primary);
+    margin-bottom: 6px;
+}
+
+.voip-consent-box p {
+    margin: 0 0 10px;
+    color: var(--text-muted, #9fb0a9);
+    line-height: 1.45;
+}
+
+.voip-consent-checkbox {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    cursor: pointer;
+    color: var(--text, #e7eceb);
+    font-weight: 500;
+}
+
+.voip-consent-checkbox input {
+    margin-top: 3px;
+    accent-color: var(--primary);
+}
+
+.voip-lobby-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    max-width: 480px;
+}
+
+.voip-join-group {
+    display: flex;
+    gap: 8px;
+    width: 100%;
+}
+
+.voip-room-input {
+    flex: 1;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1f2430;
+    font-size: 13px;
+}
+
+.voip-room-input::placeholder {
+    color: #525c6b;
+    opacity: 1;
+}
+
+.voip-header h1.voip-page-title,
+.analyzer-header h1.analyzer-page-title {
+    margin: 4px 0 6px;
+    font-size: 24px;
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+}
+
+.analysis-notice {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    margin: 12px 0;
+    border-radius: 10px;
+    background: #f1f5f9;
+    border: 1px solid #cbd5e1;
+    color: #1e293b;
+    font-size: 13px;
+}
+
+.analysis-notice strong {
+    font-size: 13px;
+    color: #0f172a;
+}
+
+.error-message-body {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.error-technical-details {
+    margin-top: 4px;
+    font-size: 12px;
+    opacity: 0.9;
+}
+
+.error-technical-details summary {
+    cursor: pointer;
+    font-weight: 600;
+}
+
+.error-technical-details code {
+    display: block;
+    margin-top: 4px;
+    font-size: 11px;
+    word-break: break-word;
+}
+
+.voip-join-btn,
+.voip-copy-invite-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(120, 252, 214, 0.35);
+    background: rgba(120, 252, 214, 0.12);
+    color: var(--primary, #78fcd6);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+}
+
+.voip-invite-bar {
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    margin: 12px 0 4px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+    font-size: 12px;
+}
+
+.callshield-notice-banner,
+.callshield-warning-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 12px;
+    margin: 10px 0;
+    border-radius: 10px;
+    font-size: 12px;
+    background: rgba(244, 197, 106, 0.12);
+    border: 1px solid rgba(244, 197, 106, 0.32);
+    color: #f4c56a;
+}
+
+.callshield-interim-text {
+    opacity: 0.65;
+    font-style: italic;
+}
+
+.voip-diagnostics {
+    margin-top: 18px;
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px dashed rgba(120, 252, 214, 0.25);
+    background: rgba(10, 14, 13, 0.72);
+    font-size: 12px;
+}
+
+.voip-diagnostics summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    color: var(--primary, #78fcd6);
+    font-weight: 600;
+    letter-spacing: 0.05em;
+}
+
+.voip-diag-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+    margin-top: 12px;
+}
+
+.voip-diag-grid > div {
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.voip-diag-grid span {
+    display: block;
+    font-size: 10px;
+    text-transform: uppercase;
+    color: #8d9a95;
+    margin-bottom: 3px;
+}
+
+.voip-diag-grid strong {
+    font-size: 12px;
+    color: #e7eceb;
+    word-break: break-word;
+}
