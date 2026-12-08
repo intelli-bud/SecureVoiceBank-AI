@@ -8,6 +8,7 @@ import { getApiUrl, getWsUrl } from "../utils/api";
 import {
     requestMicrophoneStream,
     formatMicrophoneError,
+    getMicrophoneProcessingInfo,
 } from "../utils/microphone";
 import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
@@ -105,6 +106,9 @@ function VoIPDetector() {
     const [callShieldStatus, setCallShieldStatus] = useState("standby");
     const [sttDegradedNotice, setSttDegradedNotice] = useState(null);
     const [providerWarning, setProviderWarning] = useState(null);
+    const [micProcessingNotice, setMicProcessingNotice] = useState(null);
+    const [liveVerdict, setLiveVerdict] = useState(null);
+    const [collectingInfo, setCollectingInfo] = useState(null);
     const [showCallShieldPanel, setShowCallShieldPanel] = useState(false);
     const [showThreatAlert, setShowThreatAlert] = useState(false);
     const [threatTimeline, setThreatTimeline] = useState([]);
@@ -131,6 +135,9 @@ function VoIPDetector() {
         aiProvider: "—",
         lastProviderLatencyMs: null,
         lastProviderError: "none",
+        browserAudioProcessing: false,
+        micFallbackUsed: false,
+        liveWindowMode: "unknown",
     });
 
     const diagRef = useRef({
@@ -147,6 +154,9 @@ function VoIPDetector() {
         aiProvider: "—",
         lastProviderLatencyMs: null,
         lastProviderError: "none",
+        browserAudioProcessing: false,
+        micFallbackUsed: false,
+        liveWindowMode: "unknown",
     });
 
     const localStreamRef = useRef(null);
@@ -182,6 +192,9 @@ function VoIPDetector() {
     const voipSessionResultsRef = useRef([]);
     const voipSessionStartRef = useRef(null);
     const voipHistorySavedRef = useRef(false);
+    const voipLiveSessionIdRef = useRef(null);
+    const voipCollectingCountRef = useRef(0);
+    const voipLowConfidenceCountRef = useRef(0);
 
     const voipProcessingRef = useRef(false);
     const voipFinalizeTimerRef = useRef(null);
@@ -228,11 +241,40 @@ function VoIPDetector() {
             aiProvider: diagRef.current.aiProvider,
             lastProviderLatencyMs: diagRef.current.lastProviderLatencyMs,
             lastProviderError: diagRef.current.lastProviderError,
+            browserAudioProcessing: diagRef.current.browserAudioProcessing,
+            micFallbackUsed: diagRef.current.micFallbackUsed,
+            liveWindowMode: diagRef.current.liveWindowMode,
         });
     };
 
-    const cleanup = ({ preserveError = false } = {}) => {
+    const generateVoipLiveSessionId = () => {
+        if (typeof crypto !== "undefined" && crypto.randomUUID) {
+            return `voip-${crypto.randomUUID()}`;
+        }
+        return `voip-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    };
+
+    const flushVoipServerSession = (useBeacon = false) => {
+        const sid = voipLiveSessionIdRef.current;
+        if (!sid) {
+            return;
+        }
+        voipLiveSessionIdRef.current = null;
+        const url = getApiUrl(`/api/live-detect/end?session_id=${encodeURIComponent(sid)}`);
+        if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
+            try {
+                navigator.sendBeacon(url);
+                return;
+            } catch {
+                // Fall back to fetch
+            }
+        }
+        fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+    };
+
+    const cleanup = ({ preserveError = false, useBeacon = false } = {}) => {
         endingCallRef.current = true;
+        flushVoipServerSession(useBeacon);
 
         if (voipFinalizeTimerRef.current) {
             clearTimeout(voipFinalizeTimerRef.current);
@@ -367,6 +409,13 @@ function VoIPDetector() {
         setIsIncomingMuted(false);
         setCallDurationSeconds(0);
         setVoiceStatus("standby");
+        setLiveVerdict(null);
+        setCollectingInfo(null);
+        setMicProcessingNotice(null);
+        diagRef.current.browserAudioProcessing = false;
+        diagRef.current.micFallbackUsed = false;
+        voipCollectingCountRef.current = 0;
+        voipLowConfidenceCountRef.current = 0;
 
         setIsDetectorEnabled(true);
         detectorEnabledRef.current = true;
@@ -404,6 +453,15 @@ function VoIPDetector() {
         }
 
         const stream = await requestMicrophoneStream();
+        const micInfo = getMicrophoneProcessingInfo(stream);
+        diagRef.current.browserAudioProcessing = Boolean(micInfo.processingActive);
+        diagRef.current.micFallbackUsed = Boolean(micInfo.fallbackUsed);
+        if (micInfo.processingActive && micInfo.notice) {
+            setMicProcessingNotice(micInfo.notice);
+        } else {
+            setMicProcessingNotice(null);
+        }
+        syncDiagnosticsSnapshot();
 
         const audioTrack = stream.getAudioTracks()[0];
         console.log("SecureVoiceBank VOIP MIC SETTINGS:", audioTrack?.getSettings?.());
@@ -662,12 +720,17 @@ function VoIPDetector() {
                 return;
             }
 
-            setVoiceStatus("analyzing");
+            if (!detectionResult) {
+                setVoiceStatus("analyzing");
+            }
             diagRef.current.windowsSent += 1;
             syncDiagnosticsSnapshot();
 
             const formData = new FormData();
             formData.append("file", blob, `voip_window_${windowNumber}.wav`);
+            if (voipLiveSessionIdRef.current) {
+                formData.append("session_id", voipLiveSessionIdRef.current);
+            }
 
             const response = await fetch(getApiUrl("/api/live-detect"), {
                 method: "POST",
@@ -691,20 +754,45 @@ function VoIPDetector() {
                 return;
             }
 
+            if (data.mode) {
+                diagRef.current.liveWindowMode = data.mode;
+            }
             diagRef.current.windowsAnswered += 1;
             syncDiagnosticsSnapshot();
 
+            if (data.state === "collecting") {
+                voipCollectingCountRef.current += 1;
+                setCollectingInfo({
+                    collected: Number(data.speech_seconds_collected || 0),
+                    required: Number(data.speech_seconds_required || 4.04),
+                    provisional: data.provisional || null,
+                });
+                setVoiceStatus("collecting");
+                return;
+            }
+
             if (data.speech_detected === false) {
+                setCollectingInfo(null);
                 setDetectionResult(null);
+                setLiveVerdict(null);
                 setVoiceStatus("silence");
                 return;
             }
 
             if (data.detection) {
+                setCollectingInfo(null);
                 const result = data.detection;
+                const lv = data.live_verdict || null;
 
+                if (lv?.low_confidence) {
+                    voipLowConfidenceCountRef.current += 1;
+                    return;
+                }
+
+                const windowVerdict = lv?.window_verdict || result.verdict;
                 voipSessionResultsRef.current.push({
-                    verdict: result.verdict,
+                    verdict: windowVerdict,
+                    rawVerdict: result.verdict,
                     confidence: Number(result.confidence) || 0,
                     aiProbability: Number(result.maximum_ai_probability) || 0,
                     aiProbabilityAverage: Number(result.ai_probability) || 0,
@@ -713,6 +801,7 @@ function VoIPDetector() {
                 });
 
                 setDetectionResult(result);
+                setLiveVerdict(lv);
                 setVoiceStatus("speech");
                 setAnalysisCount((previous) => previous + 1);
             }
@@ -757,6 +846,9 @@ function VoIPDetector() {
         }
 
         remotePipelineStartedRef.current = true;
+        voipLiveSessionIdRef.current = generateVoipLiveSessionId();
+        voipCollectingCountRef.current = 0;
+        voipLowConfidenceCountRef.current = 0;
 
         try {
             const audioContext = new AudioContext();
@@ -1298,7 +1390,10 @@ function VoIPDetector() {
         const latestCallShield = callShieldAnalysisRef.current;
 
         const speechResults = (results || []).filter(
-            (result) => result.verdict === "AI" || result.verdict === "GENUINE"
+            (result) =>
+                result.verdict === "AI" ||
+                result.verdict === "GENUINE" ||
+                result.verdict === "UNCERTAIN"
         );
 
         // Save if we completed at least one DF-Arena voice window OR a CallShield assessment
@@ -1310,7 +1405,13 @@ function VoIPDetector() {
         const speechWindows = speechResults.length;
         const aiWindows = speechResults.filter((r) => r.verdict === "AI").length;
         const genuineWindows = speechResults.filter((r) => r.verdict === "GENUINE").length;
-        const silenceWindows = Math.max(0, totalWindows - speechWindows);
+        const uncertainWindows = speechResults.filter((r) => r.verdict === "UNCERTAIN").length;
+        const collectingWindows = voipCollectingCountRef.current;
+        const lowConfidenceWindows = voipLowConfidenceCountRef.current;
+        const silenceWindows = Math.max(
+            0,
+            totalWindows - speechWindows - collectingWindows - lowConfidenceWindows
+        );
 
         const averageAiProbability =
             speechWindows > 0
@@ -1343,6 +1444,9 @@ function VoIPDetector() {
                 speechWindows,
                 aiWindows,
                 genuineWindows,
+                uncertainWindows,
+                collectingWindows,
+                lowConfidenceWindows,
                 silenceWindows,
                 threshold: AI_THRESHOLD,
                 duration: Number(duration.toFixed(1)),
@@ -1408,6 +1512,16 @@ function VoIPDetector() {
         const totalWindows = results.length;
         const aiWindows = results.filter((r) => r.verdict === "AI").length;
         const genuineWindows = results.filter((r) => r.verdict === "GENUINE").length;
+        const uncertainWindows = results.filter((r) => r.verdict === "UNCERTAIN").length;
+        const collectingWindows = voipCollectingCountRef.current;
+        const lowConfidenceWindows = voipLowConfidenceCountRef.current;
+
+        const breakdownParts = [
+            `${aiWindows} AI`,
+            `${genuineWindows} genuine`,
+            `${uncertainWindows} uncertain`,
+        ];
+        const windowBreakdownText = `${breakdownParts.join(", ")} windows`;
 
         const averageAiProbability =
             totalWindows > 0
@@ -1436,6 +1550,10 @@ function VoIPDetector() {
                 totalWindows,
                 aiWindows,
                 genuineWindows,
+                uncertainWindows,
+                collectingWindows,
+                lowConfidenceWindows,
+                windowBreakdownText,
                 averageAiProbability,
                 averageGenuineProbability,
                 peakAiProbability,
@@ -1564,21 +1682,25 @@ function VoIPDetector() {
                 remoteAudioReadyState: remoteAudioRef.current ? remoteAudioRef.current.readyState : 0,
                 transcriptFinal: callShieldTranscriptRef.current,
                 analysis: callShieldAnalysisRef.current,
+                liveVerdict,
+                collectingInfo,
+                micProcessingNotice,
+                voipSessionResults: voipSessionResultsRef.current,
             }),
         };
         return () => {
             delete window.__svbVoipDebug;
         };
-    }, [isConnected, isConnecting, connectionState, activeRoomId]);
+    }, [isConnected, isConnecting, connectionState, activeRoomId, liveVerdict, collectingInfo, micProcessingNotice]);
 
     useEffect(() => {
         const handleBeforeUnload = () => {
-            cleanup();
+            cleanup({ useBeacon: true });
         };
         window.addEventListener("beforeunload", handleBeforeUnload);
         return () => {
             window.removeEventListener("beforeunload", handleBeforeUnload);
-            cleanup();
+            cleanup({ useBeacon: true });
         };
     }, []);
 
@@ -1873,6 +1995,16 @@ function VoIPDetector() {
                         </div>
                     )}
 
+                    {micProcessingNotice && (
+                        <div
+                            className="analysis-notice"
+                            role="status"
+                            data-testid="mic-processing-notice"
+                        >
+                            {micProcessingNotice}
+                        </div>
+                    )}
+
                     {error && (
                         <div className="voip-error" role="alert" data-testid="voip-error">
                             <div>{error}</div>
@@ -1884,10 +2016,25 @@ function VoIPDetector() {
                             )}
                         </div>
                     )}
+
+                    <div className="voip-opus-note">
+                        Note: Incoming VoIP audio is Opus-encoded by the remote browser; codec processing cannot be disabled from the receiver.
+                    </div>
                 </div>
 
                 {voiceStatus === "analyzing" && (
                     <div className="voip-analysis-status">ANALYZING RECEIVED VOICE...</div>
+                )}
+
+                {voiceStatus === "collecting" && (
+                    <div className="voip-analysis-collecting" data-testid="voip-collecting-status">
+                        Collecting speech... {(collectingInfo?.collected || 0).toFixed(1)} / 4.0 s
+                        {collectingInfo?.provisional && isConfidenceVisible() && (
+                            <span className="voip-provisional-note">
+                                {" "}• Low-confidence preview (excluded from verdict): {collectingInfo.provisional.ai_probability}% AI
+                            </span>
+                        )}
+                    </div>
                 )}
 
                 {voiceStatus === "speech" && !detectionResult && (
@@ -1898,51 +2045,66 @@ function VoIPDetector() {
                     <div className="voip-analysis-silence">SILENCE / NO SPEECH DETECTED</div>
                 )}
 
-                {detectionResult && (
-                    <div
-                        className={`voip-detection-result ${
-                            detectionResult.verdict === "AI"
-                                ? "voip-result-ai"
-                                : "voip-result-genuine"
-                        }`}
-                        data-testid="voip-detection-result"
-                    >
-                        <div className="voip-result-header">
-                            <div className="voip-result-label">SecureVoiceBank DETECTION</div>
+                {detectionResult && (() => {
+                    const shownVerdict = liveVerdict?.verdict || detectionResult.verdict;
+                    const shownAi =
+                        liveVerdict?.smoothed_ai_probability ??
+                        detectionResult.ai_probability;
+                    const resultClass =
+                        shownVerdict === "AI"
+                            ? "voip-result-ai"
+                            : shownVerdict === "UNCERTAIN"
+                                ? "voip-result-uncertain"
+                                : "voip-result-genuine";
+                    return (
+                        <div
+                            className={`voip-detection-result ${resultClass}`}
+                            data-testid="voip-detection-result"
+                        >
+                            <div className="voip-result-header">
+                                <div className="voip-result-label">SecureVoiceBank DETECTION</div>
 
-                            <button
-                                type="button"
-                                className="voip-result-close"
-                                onClick={() => {
-                                    setDetectionResult(null);
-                                    setVoiceStatus("standby");
-                                    setAnalysisCount(0);
-                                }}
-                                aria-label="Close voice detection analysis"
-                            >
-                                ×
-                            </button>
+                                <button
+                                    type="button"
+                                    className="voip-result-close"
+                                    onClick={() => {
+                                        setDetectionResult(null);
+                                        setLiveVerdict(null);
+                                        setVoiceStatus("standby");
+                                        setAnalysisCount(0);
+                                    }}
+                                    aria-label="Close voice detection analysis"
+                                >
+                                    ×
+                                </button>
+                            </div>
+
+                            <div className="voip-result-title">
+                                {shownVerdict === "AI"
+                                    ? "AI / SPOOF VOICE"
+                                    : shownVerdict === "UNCERTAIN"
+                                        ? "UNCERTAIN — BORDERLINE SCORE"
+                                        : "GENUINE HUMAN VOICE"}
+                            </div>
+
+                            {isConfidenceVisible() && (
+                                <>
+                                    <div className="voip-result-score">
+                                        {shownVerdict === "UNCERTAIN"
+                                            ? `${shownAi}% AI`
+                                            : `${detectionResult.confidence}%`}
+                                    </div>
+
+                                    <div className="voip-result-subtitle" data-testid="voip-window-count">
+                                        {liveVerdict?.windows_in_median > 1
+                                            ? `Smoothed (${liveVerdict.windows_in_median}-win median: ${shownAi}% AI) • Window #${analysisCount}`
+                                            : `Confidence • Window #${analysisCount}`}
+                                    </div>
+                                </>
+                            )}
                         </div>
-
-                        <div className="voip-result-title">
-                            {detectionResult.verdict === "AI"
-                                ? "AI / SPOOF VOICE"
-                                : "GENUINE HUMAN VOICE"}
-                        </div>
-
-                        {isConfidenceVisible() && (
-                            <>
-                                <div className="voip-result-score">
-                                    {detectionResult.confidence}%
-                                </div>
-
-                                <div className="voip-result-subtitle" data-testid="voip-window-count">
-                                    Confidence • Window #{analysisCount}
-                                </div>
-                            </>
-                        )}
-                    </div>
-                )}
+                    );
+                })()}
 
                 {/* REAL-TIME THREAT ALERT */}
                 {showThreatAlert &&
@@ -2214,7 +2376,25 @@ function VoIPDetector() {
                                 <span>GENUINE WINDOWS</span>
                                 <strong>{callSummary.genuineWindows}</strong>
                             </div>
+                            <div className="call-summary-stat">
+                                <span>UNCERTAIN WINDOWS</span>
+                                <strong>{callSummary.uncertainWindows || 0}</strong>
+                            </div>
                         </div>
+
+                        {callSummary.windowBreakdownText && (
+                            <div
+                                className="call-summary-breakdown"
+                                data-testid="call-summary-breakdown"
+                            >
+                                Window breakdown: <strong>{callSummary.windowBreakdownText}</strong>
+                                {(callSummary.collectingWindows > 0 || callSummary.lowConfidenceWindows > 0) && (
+                                    <span>
+                                        {" "}({callSummary.collectingWindows || 0} collecting, {callSummary.lowConfidenceWindows || 0} low-confidence excluded)
+                                    </span>
+                                )}
+                            </div>
+                        )}
 
                         <div className="call-summary-section">
                             <div className="callshield-section-label">VOICE AUTHENTICITY</div>
@@ -2346,6 +2526,18 @@ function VoIPDetector() {
                                 <span>Last Provider Error</span>
                                 <strong data-testid="diag-ai-error">
                                     {diagnostics.lastProviderError}
+                                </strong>
+                            </div>
+                            <div>
+                                <span>Browser Audio Proc</span>
+                                <strong data-testid="diag-browser-audio-proc">
+                                    {diagnostics.browserAudioProcessing ? "ON (fallback)" : "OFF"}
+                                </strong>
+                            </div>
+                            <div>
+                                <span>Live Window Mode</span>
+                                <strong data-testid="diag-live-window-mode">
+                                    {diagnostics.liveWindowMode}
                                 </strong>
                             </div>
                         </div>

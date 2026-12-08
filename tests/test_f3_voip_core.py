@@ -238,7 +238,7 @@ def test_core_scam_vs_benign_toggles_rejoin_and_faults():
             pB.locator("[data-testid='join-call-btn']").click()
             pA.wait_for_selector("[data-testid='call-duration']", timeout=15000)
             pB.wait_for_selector("[data-testid='call-duration']", timeout=15000)
-            time.sleep(6.0)
+            time.sleep(10.0)
             pB.locator("[data-testid='end-call-btn']").click()
             pA.wait_for_selector("[data-testid='create-call-btn']", timeout=8000)
             pB.wait_for_selector("[data-testid='create-call-btn']", timeout=8000)

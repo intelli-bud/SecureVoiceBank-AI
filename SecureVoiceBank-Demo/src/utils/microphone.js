@@ -5,6 +5,52 @@ export const DEFAULT_AUDIO_CONSTRAINTS = {
     autoGainControl: false,
 };
 
+export const MIC_PROCESSING_WARNING =
+    "Browser audio processing is on; accuracy may drop";
+
+export function getMicrophoneProcessingInfo(stream) {
+    if (stream && stream._svbMicMeta) {
+        return stream._svbMicMeta;
+    }
+    const track = stream?.getAudioTracks?.()?.[0];
+    const settings = track?.getSettings?.() || {};
+    const processingActive = Boolean(
+        settings.echoCancellation ||
+            settings.noiseSuppression ||
+            settings.autoGainControl
+    );
+    return {
+        fallbackUsed: false,
+        processingActive,
+        notice: processingActive ? MIC_PROCESSING_WARNING : null,
+        settings,
+    };
+}
+
+function attachMicMeta(stream, fallbackUsed) {
+    const track = stream?.getAudioTracks?.()?.[0];
+    const settings = track?.getSettings?.() || {};
+    const processingActive =
+        Boolean(fallbackUsed) ||
+        Boolean(
+            settings.echoCancellation ||
+                settings.noiseSuppression ||
+                settings.autoGainControl
+        );
+    const meta = {
+        fallbackUsed: Boolean(fallbackUsed),
+        processingActive,
+        notice: processingActive ? MIC_PROCESSING_WARNING : null,
+        settings,
+    };
+    try {
+        stream._svbMicMeta = meta;
+    } catch {
+        // Ignore if MediaStream is non-extensible
+    }
+    return stream;
+}
+
 export async function requestMicrophoneStream(
     audioConstraints = DEFAULT_AUDIO_CONSTRAINTS
 ) {
@@ -17,19 +63,21 @@ export async function requestMicrophoneStream(
     }
 
     try {
-        return await navigator.mediaDevices.getUserMedia({
+        const stream = await navigator.mediaDevices.getUserMedia({
             audio: audioConstraints,
             video: false,
         });
+        return attachMicMeta(stream, false);
     } catch (error) {
         if (
             error?.name === "OverconstrainedError" ||
             error?.name === "ConstraintNotSatisfiedError"
         ) {
-            return await navigator.mediaDevices.getUserMedia({
+            const fallbackStream = await navigator.mediaDevices.getUserMedia({
                 audio: true,
                 video: false,
             });
+            return attachMicMeta(fallbackStream, true);
         }
         throw error;
     }

@@ -8,6 +8,7 @@ import { getApiUrl } from "../utils/api";
 import {
     requestMicrophoneStream,
     formatMicrophoneError,
+    getMicrophoneProcessingInfo,
 } from "../utils/microphone";
 import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
@@ -24,8 +25,11 @@ function LiveDetector({ embedded = false } = {}) {
     const [isAnalyzing, setIsAnalyzing] = useState(false);
     const [error, setError] = useState(null);
     const [errorDetails, setErrorDetails] = useState(null);
+    const [micProcessingNotice, setMicProcessingNotice] = useState(null);
     const [audioLevel, setAudioLevel] = useState(0);
     const [detectionResult, setDetectionResult] = useState(null);
+    const [liveVerdict, setLiveVerdict] = useState(null);
+    const [collectingInfo, setCollectingInfo] = useState(null);
     const [detectionHistory, setDetectionHistory] = useState([]);
     const [voiceStatus, setVoiceStatus] = useState("standby");
 
@@ -40,7 +44,10 @@ function LiveDetector({ embedded = false } = {}) {
     const timelineRef = useRef(null);
 
     const sessionStartRef = useRef(null);
+    const liveSessionIdRef = useRef(null);
     const windowCounterRef = useRef(0);
+    const collectingCountRef = useRef(0);
+    const lowConfidenceCountRef = useRef(0);
 
     const sessionResultsRef = useRef([]);
     const sessionSavedRef = useRef(false);
@@ -61,15 +68,46 @@ function LiveDetector({ embedded = false } = {}) {
     // Start microphone
     // --------------------------------------------------
 
+    const generateLiveSessionId = () => {
+        if (typeof crypto !== "undefined" && crypto.randomUUID) {
+            return `live-${crypto.randomUUID()}`;
+        }
+        return `live-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+    };
+
+    const flushServerLiveSession = (useBeacon = false) => {
+        const sid = liveSessionIdRef.current;
+        if (!sid) {
+            return;
+        }
+        liveSessionIdRef.current = null;
+        const url = getApiUrl(`/api/live-detect/end?session_id=${encodeURIComponent(sid)}`);
+        if (useBeacon && typeof navigator !== "undefined" && navigator.sendBeacon) {
+            try {
+                navigator.sendBeacon(url);
+                return;
+            } catch {
+                // Fall back to fetch
+            }
+        }
+        fetch(url, { method: "POST", keepalive: true }).catch(() => {});
+    };
+
     const startRecording = async () => {
         try {
             setError(null);
             setErrorDetails(null);
+            setMicProcessingNotice(null);
             setDetectionResult(null);
+            setLiveVerdict(null);
+            setCollectingInfo(null);
             setDetectionHistory([]);
 
             sessionStartRef.current = Date.now();
+            liveSessionIdRef.current = generateLiveSessionId();
             windowCounterRef.current = 0;
+            collectingCountRef.current = 0;
+            lowConfidenceCountRef.current = 0;
 
             sessionResultsRef.current = [];
             sessionSavedRef.current = false;
@@ -81,6 +119,10 @@ function LiveDetector({ embedded = false } = {}) {
             }
 
             const stream = await requestMicrophoneStream();
+            const micInfo = getMicrophoneProcessingInfo(stream);
+            if (micInfo.processingActive && micInfo.notice) {
+                setMicProcessingNotice(micInfo.notice);
+            }
 
             const audioTrack = stream.getAudioTracks()[0];
 
@@ -384,10 +426,10 @@ function LiveDetector({ embedded = false } = {}) {
             setIsAnalyzing(true);
             setError(null);
 
-            // Hide the previous result while this new
-            // audio window is being analyzed.
-            setDetectionResult(null);
-            setVoiceStatus("analyzing");
+            // Hide the previous result only if we don't yet have a scored verdict
+            if (!detectionResult) {
+                setVoiceStatus("analyzing");
+            }
 
             const formData = new FormData();
 
@@ -401,6 +443,9 @@ function LiveDetector({ embedded = false } = {}) {
                 audioBlob,
                 `live_audio.${fileExtension}`
             );
+            if (liveSessionIdRef.current) {
+                formData.append("session_id", liveSessionIdRef.current);
+            }
 
             console.log(
                 "Sending complete audio window to SecureVoiceBank backend..."
@@ -442,57 +487,89 @@ function LiveDetector({ embedded = false } = {}) {
                 data
             );
 
-            if (
+            if (data.success && data.state === "collecting") {
+                collectingCountRef.current += 1;
+                setCollectingInfo({
+                    collected: Number(data.speech_seconds_collected || 0),
+                    required: Number(data.speech_seconds_required || 4.04),
+                    provisional: data.provisional || null,
+                });
+                setVoiceStatus("collecting");
+            } else if (
                 data.success &&
                 data.speech_detected &&
                 data.detection
             ) {
-                // Speech exists → show the real AI/Genuine result
-                setDetectionResult(data.detection);
-                setVoiceStatus("speech");
+                setCollectingInfo(null);
+                const lv = data.live_verdict || null;
 
-                const result = {
-                    window: windowNumber + 1,
-                    start: windowStart,
-                    end: windowEnd,
-                    status: data.detection.verdict,
-                    aiProbability:
-                        Number(
-                            data.detection.maximum_ai_probability
-                        ) || 0,
-                };
+                if (lv?.low_confidence) {
+                    lowConfidenceCountRef.current += 1;
+                    setDetectionHistory((previous) => [
+                        ...previous,
+                        {
+                            window: windowNumber + 1,
+                            start: windowStart,
+                            end: windowEnd,
+                            status: "LOW_CONFIDENCE",
+                            aiProbability: null,
+                        },
+                    ]);
+                } else {
+                    // Speech exists -> show the smoothed/banded AI/Genuine/Uncertain result
+                    setDetectionResult(data.detection);
+                    setLiveVerdict(lv);
+                    setVoiceStatus("speech");
 
-                sessionResultsRef.current.push({
-                    ...result,
-                    confidence:
-                        Number(
-                            data.detection.confidence
-                        ) || 0,
-                    aiProbabilityAverage:
-                        Number(
-                            data.detection.ai_probability
-                        ) || 0,
-                    genuineProbability:
-                        Number(
-                            data.detection.genuine_probability
-                        ) || 0,
-                    model:
-                        data.detection.model ||
-                        "DF-Arena 1B",
-                });
+                    const windowStatus = lv?.window_verdict || data.detection.verdict;
+                    const result = {
+                        window: windowNumber + 1,
+                        start: windowStart,
+                        end: windowEnd,
+                        status: windowStatus,
+                        rawVerdict: data.detection.verdict,
+                        aiProbability:
+                            Number(
+                                data.detection.ai_probability
+                            ) || 0,
+                        peakAiProbability:
+                            Number(
+                                data.detection.maximum_ai_probability
+                            ) || 0,
+                    };
 
-                setDetectionHistory((previous) => [
-                    ...previous,
-                    result,
-                ]);
-            }
+                    sessionResultsRef.current.push({
+                        ...result,
+                        confidence:
+                            Number(
+                                data.detection.confidence
+                            ) || 0,
+                        aiProbabilityAverage:
+                            Number(
+                                data.detection.ai_probability
+                            ) || 0,
+                        genuineProbability:
+                            Number(
+                                data.detection.genuine_probability
+                            ) || 0,
+                        model:
+                            data.detection.model ||
+                            "DF-Arena 1B",
+                    });
 
-            if (
+                    setDetectionHistory((previous) => [
+                        ...previous,
+                        result,
+                    ]);
+                }
+            } else if (
                 data.success &&
                 !data.speech_detected
             ) {
-                // Silence → remove any previous AI/Genuine score
+                // Silence -> remove any previous AI/Genuine score
+                setCollectingInfo(null);
                 setDetectionResult(null);
+                setLiveVerdict(null);
                 setVoiceStatus("silence");
 
                 setDetectionHistory((previous) => [
@@ -589,7 +666,8 @@ function LiveDetector({ embedded = false } = {}) {
         const speechResults = results.filter(
             (result) =>
                 result.status === "AI" ||
-                result.status === "GENUINE"
+                result.status === "GENUINE" ||
+                result.status === "UNCERTAIN"
         );
 
         if (speechResults.length === 0) {
@@ -616,10 +694,18 @@ function LiveDetector({ embedded = false } = {}) {
                 (result) => result.status === "GENUINE"
             ).length;
 
+        const uncertainWindows =
+            speechResults.filter(
+                (result) => result.status === "UNCERTAIN"
+            ).length;
+
+        const collectingWindows = collectingCountRef.current;
+        const lowConfidenceWindows = lowConfidenceCountRef.current;
+
         const silenceWindows =
             Math.max(
                 0,
-                totalWindows - speechWindows
+                totalWindows - speechWindows - collectingWindows - lowConfidenceWindows
             );
 
         // --------------------------------------------------
@@ -740,6 +826,15 @@ function LiveDetector({ embedded = false } = {}) {
                 genuineWindows:
                     genuineWindows,
 
+                uncertainWindows:
+                    uncertainWindows,
+
+                collectingWindows:
+                    collectingWindows,
+
+                lowConfidenceWindows:
+                    lowConfidenceWindows,
+
                 silenceWindows:
                     silenceWindows,
 
@@ -846,6 +941,7 @@ function LiveDetector({ embedded = false } = {}) {
             }
 
             finalizeSessionHistory();
+            flushServerLiveSession(false);
 
         };
 
@@ -857,7 +953,13 @@ function LiveDetector({ embedded = false } = {}) {
     // --------------------------------------------------
 
     useEffect(() => {
+        const handleBeforeUnload = () => {
+            flushServerLiveSession(true);
+        };
+        window.addEventListener("beforeunload", handleBeforeUnload);
         return () => {
+            window.removeEventListener("beforeunload", handleBeforeUnload);
+            flushServerLiveSession(true);
 
             if (sessionFinalizeTimerRef.current) {
                 clearTimeout(
@@ -911,13 +1013,31 @@ function LiveDetector({ embedded = false } = {}) {
             )
         );
 
+    const displayedVerdict =
+        liveVerdict?.verdict ||
+        detectionResult?.verdict ||
+        null;
+
+    const displayedScore =
+        liveVerdict?.smoothed_ai_probability ??
+        detectionResult?.ai_probability ??
+        detectionResult?.maximum_ai_probability ??
+        null;
+
+    const isCollecting =
+        voiceStatus === "collecting";
+
+    const isUncertain =
+        !isCollecting &&
+        displayedVerdict === "UNCERTAIN";
+
     const isAI =
-        detectionResult?.verdict ===
-        "AI";
+        !isCollecting &&
+        displayedVerdict === "AI";
 
     const isGenuine =
-        detectionResult?.verdict ===
-        "GENUINE";
+        !isCollecting &&
+        displayedVerdict === "GENUINE";
 
     const isSilence =
         voiceStatus === "silence";
@@ -933,6 +1053,11 @@ function LiveDetector({ embedded = false } = {}) {
     const genuineWindows =
         detectionHistory.filter(
             (item) => item.status === "GENUINE"
+        ).length;
+
+    const uncertainWindows =
+        detectionHistory.filter(
+            (item) => item.status === "UNCERTAIN"
         ).length;
 
     const silenceWindows =
@@ -1114,6 +1239,19 @@ function LiveDetector({ embedded = false } = {}) {
                     )}
 
 
+                    {/* MIC PROCESSING NOTICE */}
+
+                    {micProcessingNotice && (
+                        <div
+                            className="analysis-notice"
+                            role="status"
+                            data-testid="mic-processing-notice"
+                        >
+                            <Activity size={18} />
+                            <span>{micProcessingNotice}</span>
+                        </div>
+                    )}
+
                     {/* ERROR */}
 
                     {error && (
@@ -1146,14 +1284,19 @@ function LiveDetector({ embedded = false } = {}) {
             {/* DETECTION RESULT */}
 
             <div
-                className={`live-result-card ${isSilence
-                    ? "result-silence"
-                    : isAI
-                        ? "result-ai"
-                        : isGenuine
-                            ? "result-genuine"
-                            : ""
+                className={`live-result-card ${isCollecting
+                    ? "result-collecting"
+                    : isSilence
+                        ? "result-silence"
+                        : isUncertain
+                            ? "result-uncertain"
+                            : isAI
+                                ? "result-ai"
+                                : isGenuine
+                                    ? "result-genuine"
+                                    : ""
                     }`}
+                data-testid="live-result-card"
             >
 
                 <div className="result-icon">
@@ -1165,7 +1308,7 @@ function LiveDetector({ embedded = false } = {}) {
                             className="spin"
                         />
 
-                    ) : isSilence ? (
+                    ) : isCollecting || isSilence || isUncertain ? (
 
                         <Activity
                             size={24}
@@ -1196,32 +1339,44 @@ function LiveDetector({ embedded = false } = {}) {
 
                     <h3>
 
-                        {isAnalyzing
+                        {isAnalyzing && !detectionResult && !isCollecting
                             ? "Analyzing latest voice window..."
-                            : isSilence
-                                ? "SILENCE / NO SPEECH DETECTED"
-                                : isAI
-                                    ? "AI / SPOOF VOICE DETECTED"
-                                    : isGenuine
-                                        ? "GENUINE HUMAN VOICE"
-                                        : "Awaiting audio input"}
+                            : isCollecting
+                                ? `Collecting speech... ${(collectingInfo?.collected || 0).toFixed(1)} / 4.0 s`
+                                : isSilence
+                                    ? "SILENCE / NO SPEECH DETECTED"
+                                    : isUncertain
+                                        ? "UNCERTAIN — BORDERLINE SCORE"
+                                        : isAI
+                                            ? "AI / SPOOF VOICE DETECTED"
+                                            : isGenuine
+                                                ? "GENUINE HUMAN VOICE"
+                                                : "Awaiting audio input"}
 
                     </h3>
 
                     <p>
-                        {isAnalyzing
+                        {isAnalyzing && !detectionResult && !isCollecting
                             ? "DF-Arena 1B is analyzing the latest speech window."
-                            : isSilence
-                                ? "No speech was detected in the latest audio window. SecureVoiceBank is continuing to listen."
-                                : isAI
-                                    ? isConfidenceVisible()
-                                        ? `Peak AI probability: ${detectionResult.maximum_ai_probability}%.`
-                                        : "Synthetic voice characteristics detected."
-                                    : isGenuine
+                            : isCollecting
+                                ? collectingInfo?.provisional && isConfidenceVisible()
+                                    ? `Building a full 4.0 s contiguous speech window. Low-confidence preview (excluded from verdict): ${collectingInfo.provisional.ai_probability}% AI.`
+                                    : "Building a full 4.0 s contiguous speech window before scoring."
+                                : isSilence
+                                    ? "No speech was detected in the latest audio window. SecureVoiceBank is continuing to listen."
+                                    : isUncertain
                                         ? isConfidenceVisible()
-                                            ? `Peak AI probability: ${detectionResult.maximum_ai_probability}%.`
-                                            : "Voice appears genuine based on the analyzed window."
-                                        : "Start live detection and speak normally."}
+                                            ? `Smoothed AI probability: ${displayedScore}% (within uncertain band ${liveVerdict?.uncertain_low ?? 35}%–${liveVerdict?.uncertain_high ?? 55}%).`
+                                            : "Voice score is borderline; gathering additional speech windows."
+                                        : isAI
+                                            ? isConfidenceVisible()
+                                                ? `Smoothed AI probability: ${displayedScore}% (latest window peak: ${detectionResult?.maximum_ai_probability}%).`
+                                                : "Synthetic voice characteristics detected."
+                                            : isGenuine
+                                                ? isConfidenceVisible()
+                                                    ? `Smoothed AI probability: ${displayedScore}% (latest window peak: ${detectionResult?.maximum_ai_probability}%).`
+                                                    : "Voice appears genuine based on the analyzed windows."
+                                                : "Start live detection and speak normally."}
                     </p>
 
                 </div>
@@ -1229,19 +1384,16 @@ function LiveDetector({ embedded = false } = {}) {
 
                 {/* SCORE */}
 
-                {detectionResult && isConfidenceVisible() && (
+                {!isCollecting && detectionResult && isConfidenceVisible() && (
 
                     <div className="live-score">
 
                         <strong>
-                            {
-                                detectionResult
-                                    .maximum_ai_probability
-                            }%
+                            {displayedScore}%
                         </strong>
 
                         <span>
-                            AI SCORE
+                            {liveVerdict?.windows_in_median > 1 ? "SMOOTHED AI" : "AI SCORE"}
                         </span>
 
                     </div>
@@ -1291,6 +1443,11 @@ function LiveDetector({ embedded = false } = {}) {
                         </div>
 
                         <div className="timeline-stat">
+                            <span>UNCERTAIN</span>
+                            <strong>{uncertainWindows}</strong>
+                        </div>
+
+                        <div className="timeline-stat">
                             <span>SILENCE</span>
                             <strong>{silenceWindows}</strong>
                         </div>
@@ -1310,11 +1467,13 @@ function LiveDetector({ embedded = false } = {}) {
                                     ? "timeline-ai"
                                     : item.status === "GENUINE"
                                         ? "timeline-genuine"
-                                        : "timeline-silence"
+                                        : item.status === "UNCERTAIN"
+                                            ? "timeline-uncertain"
+                                            : "timeline-silence"
                                     }`}
                                 title={
-                                    item.status === "SILENCE"
-                                        ? `${item.start.toFixed(1)}s – ${item.end.toFixed(1)}s: Silence`
+                                    item.status === "SILENCE" || item.status === "LOW_CONFIDENCE"
+                                        ? `${item.start.toFixed(1)}s – ${item.end.toFixed(1)}s: ${item.status}`
                                         : isConfidenceVisible()
                                             ? `${item.start.toFixed(1)}s – ${item.end.toFixed(1)}s: ${item.status} (${item.aiProbability}%)`
                                             : `${item.start.toFixed(1)}s – ${item.end.toFixed(1)}s: ${item.status}`
@@ -1327,7 +1486,7 @@ function LiveDetector({ embedded = false } = {}) {
                                     </span>
 
                                     {isConfidenceVisible() && (
-                                        item.status === "SILENCE" ? (
+                                        item.status === "SILENCE" || item.status === "LOW_CONFIDENCE" ? (
                                             <span>—</span>
                                         ) : (
                                             <span>
@@ -1341,7 +1500,7 @@ function LiveDetector({ embedded = false } = {}) {
                                     className="timeline-window-bar"
                                     style={{
                                         opacity:
-                                            item.status === "SILENCE"
+                                            item.status === "SILENCE" || item.status === "LOW_CONFIDENCE"
                                                 ? 0.35
                                                 : Math.max(
                                                     0.35,

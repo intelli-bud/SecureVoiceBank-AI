@@ -133,6 +133,29 @@ class VoiceDetector:
             "genuine_probability": float(bonafide_probability),
         }
 
+    def detect_provisional_repeat(self, audio):
+        """
+        Low-confidence provisional score for partial speech (< 64,600 samples)
+        using DF-Arena's own repeat/tile padding (no zero-padding).
+        Excluded from session verdicts; intended only as collecting preview.
+        """
+        if not isinstance(audio, np.ndarray) or audio.ndim != 1 or len(audio) < MIN_AUDIO_SAMPLES:
+            return None
+
+        audio = audio.astype(np.float32, copy=False)
+        result = self._analyze_window(audio)
+        ai_prob = result["ai_probability"]
+        genuine_prob = result["genuine_probability"]
+        verdict = "AI" if ai_prob >= AI_THRESHOLD else "GENUINE"
+        return {
+            "verdict": verdict,
+            "ai_probability": round(ai_prob * 100, 2),
+            "genuine_probability": round(genuine_prob * 100, 2),
+            "low_confidence": True,
+            "excluded_from_verdict": True,
+            "padding_mode": "repeat",
+        }
+
     # ========================================================
     # CREATE NON-OVERLAPPING WINDOWS
     # ========================================================
