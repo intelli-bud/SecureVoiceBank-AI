@@ -8,7 +8,7 @@ model = load_silero_vad()
 _vad_lock = threading.Lock()
 
 
-def detect_speech(audio: torch.Tensor):
+def detect_speech(audio: torch.Tensor, threshold: float = 0.5):
     """
     Detect speech regions in a 16 kHz audio waveform.
 
@@ -23,6 +23,7 @@ def detect_speech(audio: torch.Tensor):
             audio,
             model,
             sampling_rate=16000,
+            threshold=threshold,
         )
 
     return speech_timestamps

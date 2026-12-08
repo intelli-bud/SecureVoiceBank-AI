@@ -72,6 +72,9 @@ def get_live_window_mode() -> str:
 def get_verdict_config() -> dict:
     uncertain_low = _env_float("SVB_UNCERTAIN_LOW", 35.0, 0.0, 45.0)
     uncertain_high = _env_float("SVB_UNCERTAIN_HIGH", 55.0, 45.0, 100.0)
+    level_norm = _env_str("SVB_LIVE_LEVEL_NORM", "off")
+    if level_norm not in ("off", "rms", "peak"):
+        level_norm = "off"
     return {
         "mode": get_live_window_mode(),
         "buffer_seconds": _env_float("SVB_LIVE_BUFFER_SECONDS", 16.0, 8.0, 30.0),
@@ -79,9 +82,79 @@ def get_verdict_config() -> dict:
         "uncertain_low": uncertain_low,
         "uncertain_high": uncertain_high,
         "min_speech_fraction": _env_float("SVB_MIN_SPEECH_FRACTION", 0.25, 0.0, 1.0),
+        "vad_threshold": _env_float("SVB_LIVE_VAD_THRESHOLD", 0.5, 0.1, 0.95),
+        "snr_gate_db": _env_float("SVB_LIVE_SNR_GATE_DB", 0.0, 0.0, 30.0),
+        "level_norm": level_norm,
+        "target_dbfs": _env_float("SVB_LIVE_TARGET_DBFS", -16.0, -35.0, -3.0),
         "session_ttl_seconds": _env_float("SVB_LIVE_SESSION_TTL_SECONDS", 120.0, 15.0, 900.0),
         "debug_dump_windows": _env_bool("SVB_DEBUG_DUMP_WINDOWS", False),
     }
+
+
+def _estimate_noise_floor_rms(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> float:
+    """Estimate background noise floor RMS from 15th-percentile 50 ms frame RMS."""
+    frame_n = max(1, int(sample_rate * 0.05))
+    n_frames = len(audio) // frame_n
+    if n_frames < 8:
+        return 0.0
+    frames = audio[: n_frames * frame_n].reshape(n_frames, frame_n)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+    return float(np.percentile(frame_rms, 15))
+
+
+def _filter_segments_by_snr(
+    audio: np.ndarray,
+    speech_segments: list[dict],
+    snr_gate_db: float,
+    sample_rate: int = SAMPLE_RATE,
+) -> tuple[list[dict], int]:
+    """Optional SNR gate rejecting low-energy background babble segments admitted by VAD."""
+    if snr_gate_db <= 0.0 or not speech_segments or len(audio) < sample_rate * 4:
+        return speech_segments, 0
+    noise_floor = _estimate_noise_floor_rms(audio, sample_rate)
+    if noise_floor < 1e-4:
+        # Clean silence floor: do not gate real speech
+        return speech_segments, 0
+    min_seg_rms = noise_floor * (10.0 ** (snr_gate_db / 20.0))
+    kept = []
+    rejected = 0
+    for seg in speech_segments:
+        s = int(seg["start"])
+        e = int(seg["end"])
+        if e <= s:
+            continue
+        seg_rms = float(np.sqrt(np.mean(audio[s:e] ** 2)))
+        if seg_rms >= min_seg_rms:
+            kept.append(seg)
+        else:
+            rejected += 1
+    return kept, rejected
+
+
+def _normalize_live_window(audio: np.ndarray, mode: str, target_dbfs: float) -> np.ndarray:
+    """Optional live-only level normalization (off by default). Upload path is unaffected."""
+    if mode == "off" or len(audio) == 0:
+        return audio
+    max_gain = 10.0 ** (24.0 / 20.0)  # cap boost at +24 dB
+    if mode == "rms":
+        cur_rms = float(np.sqrt(np.mean(audio * audio)))
+        if cur_rms < 1e-5:
+            return audio
+        target_rms = 10.0 ** (target_dbfs / 20.0)
+        gain = min(max_gain, target_rms / cur_rms)
+        scaled = audio * gain
+        peak = float(np.max(np.abs(scaled)))
+        if peak > 0.99:
+            scaled = scaled * (0.99 / peak)
+        return scaled.astype(np.float32, copy=False)
+    if mode == "peak":
+        cur_peak = float(np.max(np.abs(audio)))
+        if cur_peak < 1e-5:
+            return audio
+        target_peak = min(0.99, 10.0 ** (target_dbfs / 20.0))
+        gain = min(max_gain, target_peak / cur_peak)
+        return np.clip(audio * gain, -0.99, 0.99).astype(np.float32, copy=False)
+    return audio
 
 
 def _classify_live_score(ai_pct: float, uncertain_low: float, uncertain_high: float) -> str:
@@ -263,7 +336,13 @@ def _process_legacy_live(
     session: Optional[LiveSessionState],
     cfg: dict,
 ):
-    speech_segments = detect_speech(torch.from_numpy(audio))
+    speech_segments = detect_speech(
+        torch.from_numpy(audio),
+        threshold=cfg["vad_threshold"],
+    )
+    speech_segments, _ = _filter_segments_by_snr(
+        audio, speech_segments, cfg["snr_gate_db"], sample_rate
+    )
     if not speech_segments:
         return {
             "success": True,
@@ -304,6 +383,7 @@ def _process_legacy_live(
             "message": "Speech segment too short for reliable analysis.",
         }
 
+    speech_audio = _normalize_live_window(speech_audio, cfg["level_norm"], cfg["target_dbfs"])
     detection = detector.detect(speech_audio)
     window_speech_fraction = min(1.0, len(speech_audio) / float(WINDOW_SAMPLES))
 
@@ -369,7 +449,13 @@ def _process_accumulate_live(
                 session.consumed_raw_index = session.raw_start_index
 
         # Run Silero VAD over the rolling buffer (no chunk-edge VAD resets or splice cuts)
-        speech_segments = detect_speech(torch.from_numpy(session.raw_ring))
+        speech_segments = detect_speech(
+            torch.from_numpy(session.raw_ring),
+            threshold=cfg["vad_threshold"],
+        )
+        speech_segments, snr_rejected_segments = _filter_segments_by_snr(
+            session.raw_ring, speech_segments, cfg["snr_gate_db"], sample_rate
+        )
 
         chunk_speech_samples = 0
         new_speech_parts = []
@@ -461,6 +547,7 @@ def _process_accumulate_live(
         to_score = session.speech_queue[:score_samples].copy()
         session.speech_queue = session.speech_queue[score_samples:]
 
+        to_score = _normalize_live_window(to_score, cfg["level_norm"], cfg["target_dbfs"])
         detection = detector.detect(to_score)
         session.windows_dumped += 1
         _maybe_dump_windows(
@@ -488,6 +575,8 @@ def _process_accumulate_live(
             "speech_seconds_required": required_seconds,
             "chunk_speech_fraction": round(chunk_speech_fraction, 4),
             "window_speech_fraction": 1.0,
+            "snr_rejected_segments": snr_rejected_segments,
+            "level_norm": cfg["level_norm"],
             "low_confidence": live_verdict["low_confidence"],
             "detection": detection,
             "live_verdict": live_verdict,

@@ -114,12 +114,16 @@ def write_wav_pcm16(path: Path, audio: np.ndarray, sr: int = 16000):
         w.writeframes(pcm.tobytes())
 
 
-def convert_to_16k_pcm_wav(src: Path, dst: Path):
+def convert_to_pcm_wav(src: Path, dst: Path, sample_rate: int = 16000):
     cmd = [
         str(FFMPEG_BIN), "-hide_banner", "-loglevel", "error", "-y",
-        "-i", str(src), "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst),
+        "-i", str(src), "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le", str(dst),
     ]
     subprocess.run(cmd, check=True)
+
+
+def convert_to_16k_pcm_wav(src: Path, dst: Path):
+    convert_to_pcm_wav(src, dst, sample_rate=16000)
 
 
 def add_leading_silence(src_wav: Path, dst_wav: Path, lead_s: float = 1.0):
@@ -203,7 +207,7 @@ print(json.dumps(results))
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def make_acoustic_variant(clean_wav: Path, condition: str, dst_wav: Path):
+def make_acoustic_variant(clean_wav: Path, condition: str, dst_wav: Path, target_sr: int = 44100):
     arr, sr = read_wav_f32(clean_wav)
     if condition == "opus_24k":
         tmp_opus = dst_wav.with_suffix(".ogg")
@@ -212,7 +216,7 @@ def make_acoustic_variant(clean_wav: Path, condition: str, dst_wav: Path):
              "-i", str(clean_wav), "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "24k", str(tmp_opus)],
             check=True,
         )
-        convert_to_16k_pcm_wav(tmp_opus, dst_wav)
+        convert_to_pcm_wav(tmp_opus, dst_wav, sample_rate=target_sr)
         tmp_opus.unlink(missing_ok=True)
         return
 
@@ -224,7 +228,7 @@ def make_acoustic_variant(clean_wav: Path, condition: str, dst_wav: Path):
              "-af", "highpass=f=300,lowpass=f=3400", "-c:a", "pcm_s16le", str(tmp_8k)],
             check=True,
         )
-        convert_to_16k_pcm_wav(tmp_8k, dst_wav)
+        convert_to_pcm_wav(tmp_8k, dst_wav, sample_rate=target_sr)
         tmp_8k.unlink(missing_ok=True)
         return
 
@@ -233,7 +237,9 @@ def make_acoustic_variant(clean_wav: Path, condition: str, dst_wav: Path):
         rng = np.random.default_rng(42)
         active = arr[np.abs(arr) > 0.005]
         sig_rms = float(np.sqrt(np.mean(active ** 2))) if len(active) else float(np.sqrt(np.mean(arr ** 2)) + 1e-8)
-        noise_rms = sig_rms / (10.0 ** (snr_db / 20.0))
+        # Scale fullband white noise so 0-8 kHz in-band SNR equals target snr_db at native rate
+        band_scale = math.sqrt(float(sr) / 16000.0) if sr > 16000 else 1.0
+        noise_rms = (sig_rms / (10.0 ** (snr_db / 20.0))) * band_scale
         noise = rng.normal(0.0, noise_rms, size=len(arr)).astype(np.float32)
         write_wav_pcm16(dst_wav, arr + noise, sr)
         return
@@ -479,21 +485,24 @@ def main():
             )
             sys.exit(2)
 
-        # 1. Transcode inputs to 16 kHz PCM WAV & compute VAD inventory
+        # 1. Transcode inputs: 16 kHz for VAD inventory; 44.1 kHz native browser rate for fair fake-mic + upload parity
         clean_wavs = []
         for idx, it in enumerate(items):
-            clean_wav = tmp_dir / f"clean_{idx:03d}_{Path(it['name']).stem}.wav"
+            clean_16k = tmp_dir / f"clean16_{idx:03d}_{Path(it['name']).stem}.wav"
+            clean_native = tmp_dir / f"clean44_{idx:03d}_{Path(it['name']).stem}.wav"
             fake_wav = tmp_dir / f"fakemic_{idx:03d}_{Path(it['name']).stem}.wav"
-            convert_to_16k_pcm_wav(it["src_path"], clean_wav)
-            add_leading_silence(clean_wav, fake_wav, lead_s=1.0)
-            it["clean_wav"] = clean_wav
+            convert_to_16k_pcm_wav(it["src_path"], clean_16k)
+            convert_to_pcm_wav(it["src_path"], clean_native, sample_rate=44100)
+            add_leading_silence(clean_native, fake_wav, lead_s=1.0)
+            it["clean_16k_wav"] = clean_16k
+            it["clean_wav"] = clean_native
             it["fake_mic_wav"] = fake_wav
             it.update(probe_format(it["src_path"]))
-            clean_wavs.append(clean_wav)
+            clean_wavs.append(clean_16k)
 
         vad_map = compute_vad_inventory(clean_wavs)
         for it in items:
-            it.update(vad_map[str(it["clean_wav"])])
+            it.update(vad_map[str(it["clean_16k_wav"])])
 
         print("=== FILE INVENTORY ===", flush=True)
         for it in items:
