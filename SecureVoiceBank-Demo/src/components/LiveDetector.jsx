@@ -50,6 +50,7 @@ function LiveDetector({ embedded = false } = {}) {
     const lowConfidenceCountRef = useRef(0);
 
     const sessionResultsRef = useRef([]);
+    const latestSummaryRef = useRef(null);
     const sessionSavedRef = useRef(false);
     const sessionFinalizeTimerRef = useRef(null);
     const finalizingSessionRef = useRef(false);
@@ -110,6 +111,7 @@ function LiveDetector({ embedded = false } = {}) {
             lowConfidenceCountRef.current = 0;
 
             sessionResultsRef.current = [];
+            latestSummaryRef.current = null;
             sessionSavedRef.current = false;
             finalizingSessionRef.current = false;
 
@@ -443,6 +445,7 @@ function LiveDetector({ embedded = false } = {}) {
                 audioBlob,
                 `live_audio.${fileExtension}`
             );
+            formData.append("source", "live");
             if (liveSessionIdRef.current) {
                 formData.append("session_id", liveSessionIdRef.current);
             }
@@ -487,12 +490,16 @@ function LiveDetector({ embedded = false } = {}) {
                 data
             );
 
+            if (data.session_summary) {
+                latestSummaryRef.current = data.session_summary;
+            }
+
             if (data.success && data.state === "collecting") {
                 collectingCountRef.current += 1;
                 setCollectingInfo({
                     collected: Number(data.speech_seconds_collected || 0),
                     required: Number(data.speech_seconds_required || 4.04),
-                    provisional: data.provisional || null,
+                    provisional: null,
                 });
                 setVoiceStatus("collecting");
             } else if (
@@ -750,18 +757,24 @@ function LiveDetector({ embedded = false } = {}) {
         // FINAL SESSION VERDICT
         // --------------------------------------------------
 
-        const AI_THRESHOLD = 45;
+        const backendSummary = latestSummaryRef.current;
+        const verdict =
+            backendSummary?.verdict ||
+            (averageAiProbability >= 65
+                ? "AI"
+                : averageAiProbability <= 38
+                    ? "GENUINE"
+                    : "UNCERTAIN");
+        const AI_THRESHOLD = Number(backendSummary?.ai_threshold) || 65;
 
-        const isAI =
-            averageAiProbability >= AI_THRESHOLD;
-
-        // --------------------------------------------------
-        // SESSION CONFIDENCE
-        // --------------------------------------------------
-
-        const sessionConfidence = isAI
-            ? averageAiProbability
-            : averageGenuineProbability;
+        const sessionConfidence =
+            backendSummary?.confidence !== undefined
+                ? Number(backendSummary.confidence)
+                : verdict === "AI"
+                    ? averageAiProbability
+                    : verdict === "GENUINE"
+                        ? averageGenuineProbability
+                        : Math.min(65, Math.max(averageAiProbability, averageGenuineProbability));
 
         // --------------------------------------------------
         // SESSION DURATION
@@ -785,9 +798,7 @@ function LiveDetector({ embedded = false } = {}) {
                 source: "Live Voice",
 
                 // Final session verdict
-                verdict: isAI
-                    ? "AI"
-                    : "GENUINE",
+                verdict,
 
                 // Aggregate session confidence
                 confidence:
@@ -858,9 +869,7 @@ function LiveDetector({ embedded = false } = {}) {
         console.log(
             "SecureVoiceBank live session saved to history:",
             {
-                verdict: isAI
-                    ? "AI"
-                    : "GENUINE",
+                verdict,
 
                 averageAiProbability,
                 averageGenuineProbability,

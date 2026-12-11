@@ -875,13 +875,17 @@ function AudioAnalyzer() {
                                 <div
                                     className={`result-badge ${analysisResult.verdict === "AI"
                                         ? "ai"
-                                        : "genuine"
+                                        : analysisResult.verdict === "UNCERTAIN"
+                                            ? "uncertain"
+                                            : "genuine"
                                         }`}
                                 >
 
                                     {analysisResult.verdict === "AI"
-                                        ? "AI DETECTED"
-                                        : "GENUINE VOICE"}
+                                        ? "AI / SPOOF"
+                                        : analysisResult.verdict === "UNCERTAIN"
+                                            ? "UNCERTAIN"
+                                            : "GENUINE HUMAN"}
 
                                 </div>
 
@@ -1108,9 +1112,11 @@ function AudioAnalyzer() {
                                     <strong>
                                         {analysisResult.verdict === "AI"
                                             ? "Synthetic speech detected"
-                                            : suspiciousRegions.length > 0
-                                                ? "Suspicious segment detected"
-                                                : "Voice appears genuine"}
+                                            : analysisResult.verdict === "UNCERTAIN"
+                                                ? "Inconclusive voice assessment"
+                                                : suspiciousRegions.length > 0
+                                                    ? "Suspicious segment detected"
+                                                    : "Voice appears genuine"}
                                     </strong>
 
                                     <p>
@@ -1123,20 +1129,24 @@ function AudioAnalyzer() {
                                                         1
                                                     )}s, reaching a peak AI score of ${strongestRegion.probability.toFixed(
                                                         1
-                                                    )}%. The overall average AI probability was ${analysisResult.ai_probability}%, exceeding the ${analysisResult.threshold}% detection threshold.`
+                                                    )}%. The overall calibrated AI probability was ${analysisResult.ai_probability}%, exceeding the ${analysisResult.threshold}% detection threshold.`
                                                     : `SecureVoiceBank detected suspicious synthetic speech between ${strongestRegion.start.toFixed(
                                                         1
                                                     )}s and ${strongestRegion.end.toFixed(
                                                         1
                                                     )}s.`
-                                                : `SecureVoiceBank detected synthetic speech based on the overall average AI probability.`
-                                            : suspiciousRegions.length > 0
+                                                : `SecureVoiceBank detected synthetic speech based on multi-window calibrated analysis.`
+                                            : analysisResult.verdict === "UNCERTAIN"
                                                 ? isConfidenceVisible()
-                                                    ? `The audio was classified as genuine overall, but ${suspiciousRegions.length === 1 ? "a suspicious segment was" : "suspicious segments were"} detected above the ${analysisResult.threshold}% threshold. The overall average AI probability was ${analysisResult.ai_probability}%.`
-                                                    : `The audio was classified as genuine overall, but suspicious segment${suspiciousRegions.length === 1 ? "" : "s"} were detected above the detection threshold.`
-                                                : isConfidenceVisible()
-                                                    ? `No analyzed segment exceeded the ${analysisResult.threshold}% detection threshold. The strongest AI score was ${analysisResult.maximum_ai_probability}%.`
-                                                    : `No analyzed segment exceeded the detection threshold.`}
+                                                    ? `Voice authenticity is inconclusive (${analysisResult.ai_probability}% calibrated AI probability). ${analysisResult.reason || "Borderline or degraded audio should not be classified as definitive spoof."}`
+                                                    : `Voice authenticity is inconclusive due to borderline scores or audio conditions.`
+                                                : suspiciousRegions.length > 0
+                                                    ? isConfidenceVisible()
+                                                        ? `The audio was classified as genuine overall, but ${suspiciousRegions.length === 1 ? "a suspicious segment was" : "suspicious segments were"} detected above the ${analysisResult.threshold}% threshold. The overall calibrated AI probability was ${analysisResult.ai_probability}%.`
+                                                        : `The audio was classified as genuine overall, but suspicious segment${suspiciousRegions.length === 1 ? "" : "s"} were detected above the detection threshold.`
+                                                    : isConfidenceVisible()
+                                                        ? `No analyzed segment exceeded the ${analysisResult.threshold}% detection threshold. The strongest AI score was ${analysisResult.maximum_ai_probability}%.`
+                                                        : `No analyzed segment exceeded the detection threshold.`}
                                     </p>
 
                                 </div>

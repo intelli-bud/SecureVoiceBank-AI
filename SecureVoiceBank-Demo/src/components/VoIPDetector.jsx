@@ -195,6 +195,8 @@ function VoIPDetector() {
     const voipLiveSessionIdRef = useRef(null);
     const voipCollectingCountRef = useRef(0);
     const voipLowConfidenceCountRef = useRef(0);
+    const voipLatestSummaryRef = useRef(null);
+    const voipHasScoredWindowRef = useRef(false);
 
     const voipProcessingRef = useRef(false);
     const voipFinalizeTimerRef = useRef(null);
@@ -416,6 +418,8 @@ function VoIPDetector() {
         diagRef.current.micFallbackUsed = false;
         voipCollectingCountRef.current = 0;
         voipLowConfidenceCountRef.current = 0;
+        voipLatestSummaryRef.current = null;
+        voipHasScoredWindowRef.current = false;
 
         setIsDetectorEnabled(true);
         detectorEnabledRef.current = true;
@@ -720,7 +724,7 @@ function VoIPDetector() {
                 return;
             }
 
-            if (!detectionResult) {
+            if (!voipHasScoredWindowRef.current) {
                 setVoiceStatus("analyzing");
             }
             diagRef.current.windowsSent += 1;
@@ -728,6 +732,7 @@ function VoIPDetector() {
 
             const formData = new FormData();
             formData.append("file", blob, `voip_window_${windowNumber}.wav`);
+            formData.append("source", "voip");
             if (voipLiveSessionIdRef.current) {
                 formData.append("session_id", voipLiveSessionIdRef.current);
             }
@@ -760,22 +765,33 @@ function VoIPDetector() {
             diagRef.current.windowsAnswered += 1;
             syncDiagnosticsSnapshot();
 
+            if (data.session_summary) {
+                voipLatestSummaryRef.current = data.session_summary;
+            }
+
             if (data.state === "collecting") {
                 voipCollectingCountRef.current += 1;
                 setCollectingInfo({
                     collected: Number(data.speech_seconds_collected || 0),
                     required: Number(data.speech_seconds_required || 4.04),
-                    provisional: data.provisional || null,
+                    provisional: null,
                 });
-                setVoiceStatus("collecting");
+                if (!voipHasScoredWindowRef.current) {
+                    setVoiceStatus("collecting");
+                }
                 return;
             }
 
             if (data.speech_detected === false) {
                 setCollectingInfo(null);
-                setDetectionResult(null);
-                setLiveVerdict(null);
-                setVoiceStatus("silence");
+                if (!voipHasScoredWindowRef.current) {
+                    setDetectionResult(null);
+                    setLiveVerdict(null);
+                    setVoiceStatus("silence");
+                } else {
+                    // Keep the established smoothed voice verdict visible across natural turn-taking pauses
+                    setVoiceStatus("pause");
+                }
                 return;
             }
 
@@ -789,21 +805,39 @@ function VoIPDetector() {
                     return;
                 }
 
-                const windowVerdict = lv?.window_verdict || result.verdict;
-                voipSessionResultsRef.current.push({
-                    verdict: windowVerdict,
-                    rawVerdict: result.verdict,
-                    confidence: Number(result.confidence) || 0,
-                    aiProbability: Number(result.maximum_ai_probability) || 0,
-                    aiProbabilityAverage: Number(result.ai_probability) || 0,
-                    genuineProbability: Number(result.genuine_probability) || 0,
-                    model: result.model || "DF-Arena 1B",
-                });
+                const batchWindows = Array.isArray(result.window_results) && result.window_results.length > 0
+                    ? result.window_results
+                    : [
+                        {
+                            verdict: lv?.window_verdict || result.verdict,
+                            ai_probability: Number(result.window_ai_probability ?? result.ai_probability) || 0,
+                            genuine_probability: Number(result.window_genuine_probability ?? result.genuine_probability) || 0,
+                            smoothed_ai_probability: Number(lv?.smoothed_ai_probability ?? result.ai_probability) || 0,
+                        },
+                    ];
 
+                for (const win of batchWindows) {
+                    const wVerdict = win.verdict || lv?.window_verdict || result.verdict;
+                    const wAi = Number(win.ai_probability) || 0;
+                    const wSmoothed = Number(win.smoothed_ai_probability ?? lv?.smoothed_ai_probability ?? wAi) || 0;
+                    voipSessionResultsRef.current.push({
+                        verdict: wVerdict,
+                        rawVerdict: result.verdict,
+                        confidence: Number(lv?.confidence ?? result.confidence) || 0,
+                        aiProbability: wAi,
+                        aiProbabilityAverage: wSmoothed,
+                        genuineProbability: Number((100 - wSmoothed).toFixed(2)),
+                        model: result.model || "DF-Arena 1B",
+                    });
+                }
+
+                voipHasScoredWindowRef.current = true;
                 setDetectionResult(result);
                 setLiveVerdict(lv);
                 setVoiceStatus("speech");
-                setAnalysisCount((previous) => previous + 1);
+                setAnalysisCount(
+                    Number(result.total_valid_windows) || voipSessionResultsRef.current.length
+                );
             }
         } catch (err) {
             console.error("VoIP audio analysis failed:", err);
@@ -849,6 +883,8 @@ function VoIPDetector() {
         voipLiveSessionIdRef.current = generateVoipLiveSessionId();
         voipCollectingCountRef.current = 0;
         voipLowConfidenceCountRef.current = 0;
+        voipLatestSummaryRef.current = null;
+        voipHasScoredWindowRef.current = false;
 
         try {
             const audioContext = new AudioContext();
@@ -960,7 +996,7 @@ function VoIPDetector() {
                 remoteWindowNumberRef.current += 1;
 
                 // Bound queue to prevent unbounded lag; track skipped windows cleanly
-                if (remoteAnalysisQueueRef.current.length >= 2) {
+                if (remoteAnalysisQueueRef.current.length >= 3) {
                     remoteAnalysisQueueRef.current.shift();
                     diagRef.current.windowsSkipped += 1;
                     syncDiagnosticsSnapshot();
@@ -1381,52 +1417,178 @@ function VoIPDetector() {
         setTimeout(() => setCopiedInvite(false), 2000);
     };
 
-    const saveVoipSessionToHistory = () => {
+    const computeAuthoritativeVoipSummary = () => {
+        const backend = voipLatestSummaryRef.current;
+        const results = voipSessionResultsRef.current || [];
+        const speechResults = results.filter(
+            (r) => r.verdict === "AI" || r.verdict === "GENUINE" || r.verdict === "UNCERTAIN"
+        );
+
+        if (backend && Number(backend.valid_speech_windows || 0) > 0) {
+            const totalWindows = Number(backend.valid_speech_windows) || 0;
+            const aiWindows = Number(backend.ai_windows) || 0;
+            const genuineWindows = Number(backend.genuine_windows) || 0;
+            const uncertainWindows = Number(backend.uncertain_windows) || 0;
+            const rejectedWindows = Number(backend.rejected_windows) || 0;
+            const collectingWindows =
+                Number(backend.collecting_chunks ?? voipCollectingCountRef.current) || 0;
+            const silenceWindows = Number(backend.silence_chunks) || 0;
+            const verdict = backend.verdict || "UNCERTAIN";
+            const classification =
+                backend.classification ||
+                (verdict === "AI"
+                    ? "AI / SPOOF"
+                    : verdict === "GENUINE"
+                        ? "GENUINE HUMAN"
+                        : "UNCERTAIN");
+            return {
+                hasVoiceData: true,
+                verdict,
+                classification,
+                reason: backend.reason || "",
+                confidence: Number(backend.confidence) || 0,
+                averageConfidence: Number(backend.average_confidence ?? backend.confidence) || 0,
+                smoothedAiProbability: Number(backend.smoothed_ai_probability) || 0,
+                smoothedGenuineProbability: Number(backend.smoothed_genuine_probability) || 0,
+                averageAiProbability: Number(backend.average_ai_probability) || 0,
+                averageGenuineProbability: Number(backend.average_genuine_probability) || 0,
+                peakAiProbability: Number(backend.peak_ai_probability) || 0,
+                totalWindows,
+                speechWindows: totalWindows,
+                aiWindows,
+                genuineWindows,
+                uncertainWindows,
+                rejectedWindows,
+                collectingWindows,
+                lowConfidenceWindows: rejectedWindows + voipLowConfidenceCountRef.current,
+                silenceWindows,
+                threshold: Number(backend.ai_threshold) || 85,
+                model: speechResults[0]?.model || "DF-Arena 1B",
+            };
+        }
+
+        // Fallback if backend summary is unavailable: mirror the exact VoIP 3-state
+        // smoothed median + 85% / 60% / 3-consecutive rule (never 1-window peak flip).
+        const speechWindows = speechResults.length;
+        if (speechWindows === 0) {
+            return {
+                hasVoiceData: false,
+                verdict: "UNCERTAIN",
+                classification: "UNCERTAIN",
+                reason: "No valid speech windows analyzed.",
+                confidence: 0,
+                averageConfidence: 0,
+                smoothedAiProbability: 0,
+                smoothedGenuineProbability: 0,
+                averageAiProbability: 0,
+                averageGenuineProbability: 0,
+                peakAiProbability: 0,
+                totalWindows: 0,
+                speechWindows: 0,
+                aiWindows: 0,
+                genuineWindows: 0,
+                uncertainWindows: 0,
+                rejectedWindows: 0,
+                collectingWindows: voipCollectingCountRef.current,
+                lowConfidenceWindows: voipLowConfidenceCountRef.current,
+                silenceWindows: 0,
+                threshold: 85,
+                model: "DF-Arena 1B",
+            };
+        }
+
+        const aiWindows = speechResults.filter((r) => r.verdict === "AI").length;
+        const genuineWindows = speechResults.filter((r) => r.verdict === "GENUINE").length;
+        const uncertainWindows = speechResults.filter((r) => r.verdict === "UNCERTAIN").length;
+
+        const smoothedVals = speechResults.map((r) => Number(r.aiProbabilityAverage || 0));
+        const sortedSmoothed = [...smoothedVals].sort((a, b) => a - b);
+        const mid = Math.floor(sortedSmoothed.length / 2);
+        const medianAi =
+            sortedSmoothed.length % 2 === 0
+                ? (sortedSmoothed[mid - 1] + sortedSmoothed[mid]) / 2
+                : sortedSmoothed[mid];
+        const averageAiProbability =
+            smoothedVals.reduce((s, v) => s + v, 0) / speechWindows;
+        const averageGenuineProbability = 100 - averageAiProbability;
+        const peakAiProbability = Math.max(
+            ...speechResults.map((r) => Number(r.aiProbability || 0))
+        );
+
+        let maxConsecAi = 0;
+        let curConsecAi = 0;
+        for (const r of speechResults) {
+            if (r.verdict === "AI") {
+                curConsecAi += 1;
+                if (curConsecAi > maxConsecAi) maxConsecAi = curConsecAi;
+            } else {
+                curConsecAi = 0;
+            }
+        }
+        const recent = speechResults.slice(-5);
+        const recentAiRatio =
+            recent.filter((r) => r.verdict === "AI").length / Math.max(1, recent.length);
+
+        let verdict = "UNCERTAIN";
+        if (medianAi >= 85 && recentAiRatio >= 0.6 && maxConsecAi >= 3) {
+            verdict = "AI";
+        } else if (medianAi <= 50 && recentAiRatio < 0.6 && maxConsecAi < 2) {
+            verdict = "GENUINE";
+        }
+        const classification =
+            verdict === "AI"
+                ? "AI / SPOOF"
+                : verdict === "GENUINE"
+                    ? "GENUINE HUMAN"
+                    : "UNCERTAIN";
+        const confidence =
+            verdict === "AI"
+                ? medianAi
+                : verdict === "GENUINE"
+                    ? 100 - medianAi
+                    : Math.min(65, Math.max(medianAi, 100 - medianAi));
+
+        return {
+            hasVoiceData: true,
+            verdict,
+            classification,
+            reason: "",
+            confidence,
+            averageConfidence: confidence,
+            smoothedAiProbability: medianAi,
+            smoothedGenuineProbability: 100 - medianAi,
+            averageAiProbability,
+            averageGenuineProbability,
+            peakAiProbability,
+            totalWindows: speechWindows,
+            speechWindows,
+            aiWindows,
+            genuineWindows,
+            uncertainWindows,
+            rejectedWindows: 0,
+            collectingWindows: voipCollectingCountRef.current,
+            lowConfidenceWindows: voipLowConfidenceCountRef.current,
+            silenceWindows: Math.max(
+                0,
+                remoteWindowNumberRef.current - speechWindows - voipCollectingCountRef.current
+            ),
+            threshold: 85,
+            model: speechResults[0]?.model || "DF-Arena 1B",
+        };
+    };
+
+    const saveVoipSessionToHistory = (precomputedSummary = null) => {
         if (voipHistorySavedRef.current) {
             return;
         }
 
-        const results = voipSessionResultsRef.current;
+        const summary = precomputedSummary || computeAuthoritativeVoipSummary();
         const latestCallShield = callShieldAnalysisRef.current;
 
-        const speechResults = (results || []).filter(
-            (result) =>
-                result.verdict === "AI" ||
-                result.verdict === "GENUINE" ||
-                result.verdict === "UNCERTAIN"
-        );
-
-        // Save if we completed at least one DF-Arena voice window OR a CallShield assessment
-        if (speechResults.length === 0 && !latestCallShield) {
+        // Save if we completed at least one valid DF-Arena voice window OR a CallShield assessment
+        if (!summary.hasVoiceData && !latestCallShield) {
             return;
         }
-
-        const totalWindows = Math.max(remoteWindowNumberRef.current, speechResults.length);
-        const speechWindows = speechResults.length;
-        const aiWindows = speechResults.filter((r) => r.verdict === "AI").length;
-        const genuineWindows = speechResults.filter((r) => r.verdict === "GENUINE").length;
-        const uncertainWindows = speechResults.filter((r) => r.verdict === "UNCERTAIN").length;
-        const collectingWindows = voipCollectingCountRef.current;
-        const lowConfidenceWindows = voipLowConfidenceCountRef.current;
-        const silenceWindows = Math.max(
-            0,
-            totalWindows - speechWindows - collectingWindows - lowConfidenceWindows
-        );
-
-        const averageAiProbability =
-            speechWindows > 0
-                ? speechResults.reduce((s, r) => s + Number(r.aiProbabilityAverage || 0), 0) /
-                  speechWindows
-                : 0;
-        const averageGenuineProbability = speechWindows > 0 ? 100 - averageAiProbability : 0;
-        const peakAiProbability =
-            speechWindows > 0
-                ? Math.max(...speechResults.map((r) => Number(r.aiProbability || 0)))
-                : 0;
-
-        const AI_THRESHOLD = 45;
-        const isAI = speechWindows > 0 && averageAiProbability >= AI_THRESHOLD;
-        const sessionConfidence = isAI ? averageAiProbability : averageGenuineProbability;
 
         const duration = voipSessionStartRef.current
             ? (Date.now() - voipSessionStartRef.current) / 1000
@@ -1435,22 +1597,24 @@ function VoIPDetector() {
         if (isHistoryAutoSaveEnabled()) {
             saveHistory({
                 source: "VoIP Monitor",
-                verdict: isAI ? "AI" : "GENUINE",
-                confidence: Number(sessionConfidence.toFixed(2)),
-                averageAi: Number(averageAiProbability.toFixed(2)),
-                genuineProbability: Number(averageGenuineProbability.toFixed(2)),
-                peakAi: Number(peakAiProbability.toFixed(2)),
-                windowsAnalyzed: totalWindows,
-                speechWindows,
-                aiWindows,
-                genuineWindows,
-                uncertainWindows,
-                collectingWindows,
-                lowConfidenceWindows,
-                silenceWindows,
-                threshold: AI_THRESHOLD,
+                verdict: summary.verdict,
+                classification: summary.classification,
+                confidence: Number(summary.confidence.toFixed(2)),
+                averageAi: Number(summary.averageAiProbability.toFixed(2)),
+                genuineProbability: Number(summary.averageGenuineProbability.toFixed(2)),
+                peakAi: Number(summary.peakAiProbability.toFixed(2)),
+                windowsAnalyzed: Math.max(remoteWindowNumberRef.current, summary.totalWindows),
+                speechWindows: summary.speechWindows,
+                aiWindows: summary.aiWindows,
+                genuineWindows: summary.genuineWindows,
+                uncertainWindows: summary.uncertainWindows,
+                rejectedWindows: summary.rejectedWindows,
+                collectingWindows: summary.collectingWindows,
+                lowConfidenceWindows: summary.lowConfidenceWindows,
+                silenceWindows: summary.silenceWindows,
+                threshold: summary.threshold,
                 duration: Number(duration.toFixed(1)),
-                model: speechResults[0]?.model || "DF-Arena 1B",
+                model: summary.model,
 
                 ...(latestCallShield
                     ? {
@@ -1508,35 +1672,13 @@ function VoIPDetector() {
             return;
         }
 
-        const results = voipSessionResultsRef.current;
-        const totalWindows = results.length;
-        const aiWindows = results.filter((r) => r.verdict === "AI").length;
-        const genuineWindows = results.filter((r) => r.verdict === "GENUINE").length;
-        const uncertainWindows = results.filter((r) => r.verdict === "UNCERTAIN").length;
-        const collectingWindows = voipCollectingCountRef.current;
-        const lowConfidenceWindows = voipLowConfidenceCountRef.current;
-
+        const summary = computeAuthoritativeVoipSummary();
         const breakdownParts = [
-            `${aiWindows} AI`,
-            `${genuineWindows} genuine`,
-            `${uncertainWindows} uncertain`,
+            `${summary.aiWindows} AI`,
+            `${summary.genuineWindows} genuine`,
+            `${summary.uncertainWindows} uncertain`,
         ];
         const windowBreakdownText = `${breakdownParts.join(", ")} windows`;
-
-        const averageAiProbability =
-            totalWindows > 0
-                ? results.reduce((s, r) => s + Number(r.aiProbabilityAverage || 0), 0) /
-                  totalWindows
-                : 0;
-        const averageGenuineProbability =
-            totalWindows > 0
-                ? results.reduce((s, r) => s + Number(r.genuineProbability || 0), 0) /
-                  totalWindows
-                : 0;
-        const peakAiProbability =
-            totalWindows > 0
-                ? Math.max(...results.map((r) => Number(r.aiProbability || 0)))
-                : 0;
         const duration = voipSessionStartRef.current
             ? (Date.now() - voipSessionStartRef.current) / 1000
             : 0;
@@ -1544,19 +1686,25 @@ function VoIPDetector() {
         const latestCallShield = callShieldAnalysisRef.current;
         const latestThreatTimeline = threatTimelineRef.current;
 
-        if (totalWindows > 0 || latestCallShield) {
+        if (summary.hasVoiceData || latestCallShield) {
             setCallSummary({
                 duration,
-                totalWindows,
-                aiWindows,
-                genuineWindows,
-                uncertainWindows,
-                collectingWindows,
-                lowConfidenceWindows,
+                verdict: summary.verdict,
+                classification: summary.classification,
+                voiceReason: summary.reason,
+                confidence: summary.confidence,
+                averageConfidence: summary.averageConfidence,
+                totalWindows: summary.totalWindows,
+                aiWindows: summary.aiWindows,
+                genuineWindows: summary.genuineWindows,
+                uncertainWindows: summary.uncertainWindows,
+                rejectedWindows: summary.rejectedWindows,
+                collectingWindows: summary.collectingWindows,
+                lowConfidenceWindows: summary.lowConfidenceWindows,
                 windowBreakdownText,
-                averageAiProbability,
-                averageGenuineProbability,
-                peakAiProbability,
+                averageAiProbability: summary.averageAiProbability,
+                averageGenuineProbability: summary.averageGenuineProbability,
+                peakAiProbability: summary.peakAiProbability,
                 riskLevel: latestCallShield?.risk_level || "UNKNOWN",
                 riskScore: Number(latestCallShield?.risk_score) || 0,
                 threatCount: latestThreatTimeline.length,
@@ -1568,7 +1716,7 @@ function VoIPDetector() {
             });
         }
 
-        saveVoipSessionToHistory();
+        saveVoipSessionToHistory(summary);
         cleanup({ preserveError });
     };
 
@@ -2026,14 +2174,9 @@ function VoIPDetector() {
                     <div className="voip-analysis-status">ANALYZING RECEIVED VOICE...</div>
                 )}
 
-                {voiceStatus === "collecting" && (
+                {voiceStatus === "collecting" && !detectionResult && (
                     <div className="voip-analysis-collecting" data-testid="voip-collecting-status">
                         Collecting speech... {(collectingInfo?.collected || 0).toFixed(1)} / 4.0 s
-                        {collectingInfo?.provisional && isConfidenceVisible() && (
-                            <span className="voip-provisional-note">
-                                {" "}• Low-confidence preview (excluded from verdict): {collectingInfo.provisional.ai_probability}% AI
-                            </span>
-                        )}
                     </div>
                 )}
 
@@ -2041,15 +2184,22 @@ function VoIPDetector() {
                     <div className="voip-analysis-receiving">● RECEIVING VOICE...</div>
                 )}
 
-                {voiceStatus === "silence" && (
+                {voiceStatus === "silence" && !detectionResult && (
                     <div className="voip-analysis-silence">SILENCE / NO SPEECH DETECTED</div>
                 )}
 
                 {detectionResult && (() => {
                     const shownVerdict = liveVerdict?.verdict || detectionResult.verdict;
-                    const shownAi =
+                    const shownAi = Number(
                         liveVerdict?.smoothed_ai_probability ??
-                        detectionResult.ai_probability;
+                            detectionResult.ai_probability ??
+                            0
+                    );
+                    const shownConfidence = Number(
+                        liveVerdict?.confidence ??
+                            detectionResult.confidence ??
+                            (shownVerdict === "AI" ? shownAi : 100 - shownAi)
+                    );
                     const resultClass =
                         shownVerdict === "AI"
                             ? "voip-result-ai"
@@ -2091,16 +2241,22 @@ function VoIPDetector() {
                                 <>
                                     <div className="voip-result-score">
                                         {shownVerdict === "UNCERTAIN"
-                                            ? `${shownAi}% AI`
-                                            : `${detectionResult.confidence}%`}
+                                            ? `${shownAi.toFixed(1)}% AI`
+                                            : `${shownConfidence.toFixed(1)}%`}
                                     </div>
 
                                     <div className="voip-result-subtitle" data-testid="voip-window-count">
                                         {liveVerdict?.windows_in_median > 1
-                                            ? `Smoothed (${liveVerdict.windows_in_median}-win median: ${shownAi}% AI) • Window #${analysisCount}`
-                                            : `Confidence • Window #${analysisCount}`}
+                                            ? `Smoothed (${liveVerdict.windows_in_median}-win median: ${shownAi.toFixed(1)}% AI) • Window #${analysisCount}`
+                                            : `Aggregated confidence • Window #${analysisCount}`}
                                     </div>
                                 </>
+                            )}
+
+                            {voiceStatus === "pause" && (
+                                <div className="voip-pause-banner">
+                                    Listening for remote speech...
+                                </div>
                             )}
                         </div>
                     );
@@ -2398,6 +2554,14 @@ function VoIPDetector() {
 
                         <div className="call-summary-section">
                             <div className="callshield-section-label">VOICE AUTHENTICITY</div>
+                            {callSummary.totalWindows > 0 && (
+                                <div
+                                    className={`call-summary-verdict ${(callSummary.verdict || "UNCERTAIN").toLowerCase()}`}
+                                    data-testid="call-summary-verdict"
+                                >
+                                    FINAL VERDICT: {callSummary.classification || callSummary.verdict || "UNCERTAIN"}
+                                </div>
+                            )}
                             <div className="call-summary-authenticity">
                                 <div>
                                     <strong>
@@ -2406,8 +2570,20 @@ function VoIPDetector() {
                                     <span>Average genuine probability</span>
                                 </div>
                                 <div>
+                                    <strong>
+                                        {callSummary.averageAiProbability.toFixed(1)}%
+                                    </strong>
+                                    <span>Average AI probability</span>
+                                </div>
+                                <div>
+                                    <strong>
+                                        {(callSummary.averageConfidence ?? callSummary.confidence ?? 0).toFixed(1)}%
+                                    </strong>
+                                    <span>Average confidence</span>
+                                </div>
+                                <div>
                                     <strong>{callSummary.peakAiProbability.toFixed(1)}%</strong>
-                                    <span>Peak AI probability</span>
+                                    <span>Peak AI probability (info only)</span>
                                 </div>
                             </div>
                         </div>

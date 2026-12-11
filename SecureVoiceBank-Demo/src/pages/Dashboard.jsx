@@ -420,7 +420,13 @@ function Dashboard({ history }) {
                                         {latestVoice ? (
                                             <div className="securevoicebank-latest-result">
                                                 <span>Latest result</span>
-                                                <strong>{latestVoice.verdict === "AI" ? "AI DETECTED" : "GENUINE VOICE"}</strong>
+                                                <strong>
+                                                    {latestVoice.verdict === "AI"
+                                                        ? "AI / SPOOF"
+                                                        : latestVoice.verdict === "UNCERTAIN"
+                                                            ? "UNCERTAIN"
+                                                            : "GENUINE HUMAN"}
+                                                </strong>
                                                 <small>{formatRelativeTime(latestVoice.timestamp)}</small>
                                             </div>
                                         ) : (
@@ -573,6 +579,7 @@ function Dashboard({ history }) {
                                             {safeHistory.slice(0, 6).map((entry) => {
                                                 const isCallShield = entry.source === "VoIP Monitor";
                                                 const isAI = entry.verdict === "AI";
+                                                const isUncertain = entry.verdict === "UNCERTAIN";
                                                 const riskLevel = entry.callShieldRiskLevel
                                                     ? String(entry.callShieldRiskLevel).toUpperCase()
                                                     : null;
@@ -586,22 +593,28 @@ function Dashboard({ history }) {
                                                                     : "call"
                                                                 : isAI
                                                                     ? "threat"
-                                                                    : "genuine"
+                                                                    : isUncertain
+                                                                        ? "call"
+                                                                        : "genuine"
                                                                 }`}
                                                         >
                                                             {isCallShield
                                                                 ? <Phone size={16} />
                                                                 : isAI
                                                                     ? <AlertTriangle size={16} />
-                                                                    : <CheckCircle2 size={16} />}
+                                                                    : isUncertain
+                                                                        ? <Activity size={16} />
+                                                                        : <CheckCircle2 size={16} />}
                                                         </div>
                                                         <div className="securevoicebank-activity-info">
                                                             <strong>
                                                                 {isCallShield
-                                                                    ? `CallShield · ${riskLevel || "ANALYZED"}`
+                                                                    ? `VoIP · ${isAI ? "AI / SPOOF" : isUncertain ? "UNCERTAIN" : "GENUINE HUMAN"} · CallShield ${riskLevel || "ANALYZED"}`
                                                                     : isAI
-                                                                        ? "AI voice detected"
-                                                                        : "Genuine voice detected"}
+                                                                        ? "AI / SPOOF voice detected"
+                                                                        : isUncertain
+                                                                            ? "Uncertain voice result"
+                                                                            : "Genuine human voice"}
                                                             </strong>
                                                             <span>
                                                                 {entry.source || "Voice analysis"} · {formatRelativeTime(entry.timestamp)}

@@ -193,6 +193,8 @@ function History() {
 
                         const isAI =
                             entry.verdict === "AI";
+                        const isUncertain =
+                            entry.verdict === "UNCERTAIN";
 
                         const date =
                             new Date(
@@ -227,12 +229,18 @@ function History() {
                                     <div
                                         className={`history-result-icon ${isAI
                                             ? "history-ai"
-                                            : "history-genuine"
+                                            : isUncertain
+                                                ? "history-uncertain"
+                                                : "history-genuine"
                                             }`}
                                     >
 
                                         {isAI ? (
                                             <ShieldAlert
+                                                size={20}
+                                            />
+                                        ) : isUncertain ? (
+                                            <Clock
                                                 size={20}
                                             />
                                         ) : (
@@ -251,13 +259,17 @@ function History() {
                                             <strong>
                                                 {isAI
                                                     ? "AI / SPOOF VOICE"
-                                                    : "GENUINE HUMAN VOICE"}
+                                                    : isUncertain
+                                                        ? "UNCERTAIN VOICE"
+                                                        : "GENUINE HUMAN VOICE"}
                                             </strong>
 
                                             <span
                                                 className={`history-badge ${isAI
                                                     ? "history-badge-ai"
-                                                    : "history-badge-genuine"
+                                                    : isUncertain
+                                                        ? "history-badge-uncertain"
+                                                        : "history-badge-genuine"
                                                     }`}
                                             >
                                                 {entry.verdict}
@@ -476,6 +488,20 @@ function History() {
 
                                                     <strong className="history-genuine-text">
                                                         {entry.genuineWindows}
+                                                    </strong>
+
+                                                </div>
+                                            )}
+
+                                            {entry.uncertainWindows !== undefined && (
+                                                <div className="history-detail-card">
+
+                                                    <span>
+                                                        UNCERTAIN WINDOWS
+                                                    </span>
+
+                                                    <strong className="history-uncertain-text">
+                                                        {entry.uncertainWindows}
                                                     </strong>
 
                                                 </div>

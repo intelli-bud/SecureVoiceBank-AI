@@ -200,7 +200,7 @@ function Settings() {
                             <span>Threshold</span>
 
                             <strong>
-                                45%
+                                Calibrated 3-State
                             </strong>
                         </div>
 

@@ -61,6 +61,12 @@ function Analytics() {
                     entry.verdict === "GENUINE"
             ).length;
 
+        const uncertainVoices =
+            history.filter(
+                entry =>
+                    entry.verdict === "UNCERTAIN"
+            ).length;
+
 
         const detectionRate =
             total > 0
@@ -196,6 +202,7 @@ function Analytics() {
             total,
             aiDetections,
             genuineVoices,
+            uncertainVoices,
             detectionRate,
             averageConfidence,
             sourceCounts,
@@ -558,7 +565,7 @@ function Analytics() {
                         <div>
                             <span>Threshold</span>
                             <strong>
-                                45%
+                                Calibrated 3-State
                             </strong>
                         </div>
 
@@ -931,6 +938,9 @@ function Analytics() {
                                 const isAI =
                                     entry.verdict ===
                                     "AI";
+                                const isUncertain =
+                                    entry.verdict ===
+                                    "UNCERTAIN";
 
                                 const hasCallShieldRisk =
                                     entry.source === "VoIP Monitor" &&
@@ -960,12 +970,18 @@ function Analytics() {
                                         <div
                                             className={`recent-analysis-icon ${isAI
                                                 ? "recent-ai"
-                                                : "recent-genuine"
+                                                : isUncertain
+                                                    ? "recent-uncertain"
+                                                    : "recent-genuine"
                                                 }`}
                                         >
 
                                             {isAI ? (
                                                 <ShieldAlert
+                                                    size={16}
+                                                />
+                                            ) : isUncertain ? (
+                                                <Activity
                                                     size={16}
                                                 />
                                             ) : (
@@ -982,7 +998,9 @@ function Analytics() {
                                             <strong>
                                                 {isAI
                                                     ? "AI / SPOOF VOICE"
-                                                    : "GENUINE HUMAN VOICE"}
+                                                    : isUncertain
+                                                        ? "UNCERTAIN VOICE"
+                                                        : "GENUINE HUMAN VOICE"}
                                             </strong>
 
                                             <span>
