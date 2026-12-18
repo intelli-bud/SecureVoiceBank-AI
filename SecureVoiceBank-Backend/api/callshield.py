@@ -10,7 +10,6 @@ from scipy.signal import resample_poly
 from ai.manager import AIManager
 from callshield.deepgram_transcriber import DeepgramTranscriber
 from callshield.vosk_transcriber import VoskTranscriber
-from utils.security import sanitize_secret_text
 
 
 router = APIRouter()
@@ -153,11 +152,11 @@ async def callshield_websocket(
 
                 except Exception as error:
                     analyzed_turn_count = target_count
-                    print(f"CALLSHIELD AI ERROR: {sanitize_secret_text(str(error))}")
+                    print(f"CALLSHIELD AI ERROR: {error}")
 
                     await safe_send({
                         "type": "scam-analysis-error",
-                        "message": "Scam-risk analysis encountered an internal error.",
+                        "message": str(error),
                     })
 
     def handle_transcript(text: str, is_final: bool):
@@ -230,15 +229,14 @@ async def callshield_websocket(
             if old and old is not vosk_t:
                 old.stop()
         except Exception as vosk_error:
-            print(f"CALLSHIELD VOSK FALLBACK ERROR: {sanitize_secret_text(str(vosk_error))}")
+            print(f"CALLSHIELD VOSK FALLBACK ERROR: {vosk_error}")
             asyncio.run_coroutine_threadsafe(
                 safe_send({
                     "type": "status",
                     "status": "error",
                     "stt_engine": "none",
                     "degraded": True,
-                    "notice": "Deepgram unavailable and local Vosk fallback model is not installed; live transcription is paused.",
-                    "message": "Speech-to-text unavailable: Deepgram failed and local Vosk model is not installed.",
+                    "message": str(vosk_error),
                 }),
                 loop,
             )
@@ -286,10 +284,9 @@ async def callshield_websocket(
                     msg_type = config.get("type")
 
                     if msg_type == "config":
-                        raw_sr = int(config.get("sample_rate", 48000))
-                        if not (8000 <= raw_sr <= 192000):
-                            raise ValueError("Unsupported audio sample_rate (must be 8000–192000 Hz).")
-                        input_sample_rate = raw_sr
+                        input_sample_rate = int(
+                            config.get("sample_rate", 48000)
+                        )
                         print("CALLSHIELD INPUT SAMPLE RATE:", input_sample_rate)
 
                         if transcriber is None:
@@ -345,11 +342,11 @@ async def callshield_websocket(
                         })
 
                 except Exception as error:
-                    print("CALLSHIELD CONFIG ERROR:", sanitize_secret_text(str(error)))
+                    print("CALLSHIELD CONFIG ERROR:", error)
                     await safe_send({
                         "type": "status",
                         "status": "error",
-                        "message": "Invalid CallShield configuration message.",
+                        "message": str(error),
                     })
                 continue
 

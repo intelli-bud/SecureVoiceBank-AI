@@ -30,25 +30,12 @@ def get_voice_logger() -> logging.Logger:
     return logger
 
 
-from utils.security import sanitize_secret_text
-
-
-def _sanitize_value(val: Any) -> Any:
-    if isinstance(val, str):
-        return sanitize_secret_text(val, max_len=320)
-    if isinstance(val, dict):
-        return {str(k): _sanitize_value(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [_sanitize_value(v) for v in val]
-    return val
-
-
 def log_diagnostic(event: str, level: int = logging.INFO, **fields: Any) -> None:
-    """Emit a single-line structured JSON diagnostic record (secrets redacted)."""
+    """Emit a single-line structured JSON diagnostic record."""
     logger = get_voice_logger()
-    payload = {"event": event, **{k: _sanitize_value(v) for k, v in fields.items()}}
+    payload = {"event": event, **fields}
     try:
         message = json.dumps(payload, default=str, separators=(",", ":"))
     except Exception:
-        message = sanitize_secret_text(f"event={event}")
+        message = f"event={event} fields={fields!r}"
     logger.log(level, message)

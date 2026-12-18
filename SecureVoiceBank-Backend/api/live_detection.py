@@ -16,8 +16,7 @@ import torch
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 
 from audio.vad import detect_speech
-from config import get_rate_limit_config, get_upload_limits
-from models.detector import GPUMemoryError, HOP_SAMPLES, SAMPLE_RATE, WINDOW_SAMPLES
+from models.detector import HOP_SAMPLES, SAMPLE_RATE, WINDOW_SAMPLES
 from models.shared import detector
 from models.temporal import (
     CLASSIFICATION_LABELS,
@@ -34,12 +33,6 @@ from utils.audio_utils import (
     extract_natural_speech,
 )
 from utils.logging_utils import log_diagnostic
-from utils.security import (
-    get_client_ip,
-    rate_limiter,
-    validate_audio_upload_filename,
-    validate_session_id,
-)
 
 
 router = APIRouter()
@@ -917,17 +910,6 @@ def _process_live_detection(
             detail="Audio chunk is empty.",
         )
 
-    chunk_duration_s = len(audio) / float(sample_rate)
-    max_chunk_s = get_upload_limits()["max_live_chunk_duration_seconds"]
-    if chunk_duration_s > max_chunk_s:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Live audio chunk duration ({chunk_duration_s:.1f}s) exceeds "
-                f"maximum allowed limit of {int(max_chunk_s)} seconds."
-            ),
-        )
-
     clean_sid = (session_id or "").strip()[:128] or None
     source_mode = _resolve_source_mode(source, clean_sid)
     cfg = get_verdict_config(source_mode)
@@ -947,33 +929,17 @@ def _process_live_detection(
 
 @router.post("/live-detect")
 async def live_detect(
-    request: Request,
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
     source: Optional[str] = Form(default=None),
 ):
-    rl_cfg = get_rate_limit_config()
-    if rl_cfg["enabled"]:
-        client_key = f"live:{get_client_ip(request)}"
-        allowed, retry_after = rate_limiter.check(
-            client_key,
-            limit=rl_cfg["live_per_minute"],
-            window_seconds=rl_cfg["window_seconds"],
+    if not file.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="No audio chunk provided.",
         )
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail="Rate limit exceeded for live audio analysis. Please slow down requests.",
-                headers={"Retry-After": str(retry_after)},
-            )
 
-    _, input_suffix = validate_audio_upload_filename(
-        file.filename,
-        allow_live_containers=True,
-    )
-    safe_session_id = validate_session_id(session_id)
-    limits = get_upload_limits()
-    max_bytes = limits["max_upload_bytes"]
+    input_suffix = Path(file.filename).suffix or ".webm"
 
     temp_input = tempfile.NamedTemporaryFile(
         suffix=input_suffix,
@@ -989,14 +955,11 @@ async def live_detect(
             if not chunk:
                 break
             total_bytes += len(chunk)
-            if total_bytes > max_bytes:
+            if total_bytes > MAX_LIVE_CHUNK_BYTES:
                 temp_input.close()
                 raise HTTPException(
                     status_code=413,
-                    detail=(
-                        f"Audio chunk exceeds maximum supported size "
-                        f"({limits['max_upload_mb']:.0f} MB)."
-                    ),
+                    detail="Audio chunk exceeds maximum supported size (20 MB).",
                 )
             temp_input.write(chunk)
 
@@ -1011,24 +974,18 @@ async def live_detect(
             _process_live_detection,
             input_path,
             input_suffix,
-            safe_session_id,
+            session_id,
             source,
         )
 
     except HTTPException:
         raise
 
-    except GPUMemoryError as oom_error:
-        raise HTTPException(
-            status_code=503,
-            detail=str(oom_error),
-        ) from oom_error
-
     except Exception as error:
         log_diagnostic(
             "live_detection_internal_error",
             level=logging.ERROR,
-            session_id=safe_session_id,
+            session_id=session_id,
             error=str(error),
         )
         raise HTTPException(

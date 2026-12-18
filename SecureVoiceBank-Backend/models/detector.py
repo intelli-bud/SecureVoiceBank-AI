@@ -9,7 +9,6 @@ import torch
 from huggingface_hub import snapshot_download
 from transformers import pipeline
 
-from config import get_device_config
 from models.temporal import (
     CLASSIFICATION_LABELS,
     TemporalVoiceAggregator,
@@ -18,10 +17,6 @@ from models.temporal import (
 )
 from utils.audio_utils import analyze_audio_quality
 from utils.logging_utils import log_diagnostic
-
-
-class GPUMemoryError(RuntimeError):
-    """Raised when CUDA runs out of memory during DF-Arena 1B inference."""
 
 # ============================================================
 # CONFIGURATION
@@ -56,31 +51,21 @@ class VoiceDetector:
         print("Loading SecureVoiceBank voice detector...")
 
         # ----------------------------------------------------
-        # Select device & precision (auto-detect CUDA; safe CPU fallback)
+        # Select device & precision
         # ----------------------------------------------------
-        dev_cfg = get_device_config()
-        device_pref = dev_cfg["device"]
-        dtype_pref = dev_cfg["dtype"]
-
         self.use_half = False
-        self.cuda_available = bool(torch.cuda.is_available())
-        if device_pref == "cpu":
-            self.device = "cpu"
-            print("SVB_DEVICE=cpu configured. Using CPU.")
-        elif self.cuda_available:
+        if torch.cuda.is_available():
             self.device = "cuda:0"
             gpu_name = torch.cuda.get_device_name(0)
             total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
             print(f"Using GPU: {gpu_name} ({total_vram_gb:.2f} GB VRAM)")
 
+            dtype_pref = os.getenv("SVB_MODEL_DTYPE", "auto").strip().lower()
             if dtype_pref == "fp16" or (dtype_pref == "auto" and total_vram_gb < 8.5):
                 self.use_half = True
         else:
             self.device = "cpu"
-            if device_pref == "cuda":
-                print("WARNING: SVB_DEVICE=cuda requested but CUDA is not available. Falling back safely to CPU.")
-            else:
-                print("CUDA not available. Using CPU.")
+            print("CUDA not available. Using CPU.")
 
         # ----------------------------------------------------
         # Download / locate model (prefer local cache first)
@@ -98,48 +83,25 @@ class VoiceDetector:
         print(f"Model path: {self.model_path}")
 
         # ----------------------------------------------------
-        # Load DF-Arena 1B model (with safe OOM fallback to CPU)
+        # Load DF-Arena 1B model
         # ----------------------------------------------------
         print("Loading DF-Arena 1B...")
 
-        try:
-            self.detector = pipeline(
-                "antispoofing",
-                model=self.model_path,
-                trust_remote_code=True,
-                device=self.device,
-            )
-            self.model = self.detector.model
-            self.feature_extractor = self.detector.feature_extractor
-            self.model.eval()
+        self.detector = pipeline(
+            "antispoofing",
+            model=self.model_path,
+            trust_remote_code=True,
+            device=self.device,
+        )
 
-            if self.use_half and self.device.startswith("cuda"):
-                self.model.half()
-                torch.cuda.empty_cache()
-                print("DF-Arena 1B running in float16 on CUDA (<8.5 GB GPU memory optimization).")
-        except Exception as load_err:
-            is_oom = isinstance(load_err, torch.cuda.OutOfMemoryError) or (
-                self.device.startswith("cuda") and "out of memory" in str(load_err).lower()
-            )
-            if not is_oom:
-                raise
-            print(
-                "WARNING: GPU ran out of memory loading DF-Arena 1B; "
-                "clearing CUDA cache and falling back safely to CPU."
-            )
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            self.device = "cpu"
-            self.use_half = False
-            self.detector = pipeline(
-                "antispoofing",
-                model=self.model_path,
-                trust_remote_code=True,
-                device="cpu",
-            )
-            self.model = self.detector.model
-            self.feature_extractor = self.detector.feature_extractor
-            self.model.eval()
+        self.model = self.detector.model
+        self.feature_extractor = self.detector.feature_extractor
+        self.model.eval()
+
+        if self.use_half and self.device.startswith("cuda"):
+            self.model.half()
+            torch.cuda.empty_cache()
+            print("DF-Arena 1B running in float16 on CUDA (<8.5 GB GPU memory optimization).")
 
         # Explicitly verify and bind class label indices from model config
         self.spoof_idx, self.bonafide_idx = self._resolve_label_indices()
@@ -168,17 +130,6 @@ class VoiceDetector:
 
         print("DF-Arena 1B loaded successfully.")
         print(f"Model device: {self.device}")
-
-    def get_runtime_info(self) -> dict[str, Any]:
-        """Return safe, non-sensitive model runtime telemetry for /api/health."""
-        return {
-            "model": "DF-Arena 1B",
-            "model_id": MODEL_ID,
-            "device": self.device,
-            "dtype": "float16" if (self.use_half and self.device.startswith("cuda")) else "float32",
-            "cuda_available": bool(torch.cuda.is_available()),
-            "ready": self.model is not None,
-        }
 
     def _resolve_label_indices(self) -> tuple[int, int]:
         """Resolve exact spoof vs bonafide class indices from DF-Arena config."""
@@ -239,23 +190,6 @@ class VoiceDetector:
                     logits_vec = logits_tensor.reshape(-1)
                 raw_logits = [float(logits_vec[0].item()), float(logits_vec[1].item())]
         except Exception as infer_error:
-            is_oom = isinstance(infer_error, torch.cuda.OutOfMemoryError) or (
-                self.device.startswith("cuda") and "out of memory" in str(infer_error).lower()
-            )
-            if is_oom:
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                log_diagnostic(
-                    "gpu_oom_error",
-                    level=logging.ERROR,
-                    error=str(infer_error),
-                    num_samples=len(arr),
-                    device=self.device,
-                )
-                raise GPUMemoryError(
-                    "GPU out of memory during voice analysis. Please retry shortly "
-                    "or configure SVB_DEVICE=cpu / SVB_MODEL_DTYPE=fp16."
-                ) from infer_error
             log_diagnostic(
                 "inference_error",
                 level=logging.ERROR,

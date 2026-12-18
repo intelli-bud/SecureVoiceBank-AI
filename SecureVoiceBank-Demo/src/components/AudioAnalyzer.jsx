@@ -349,15 +349,9 @@ function AudioAnalyzer() {
                 error
             );
 
-            const rawMsg = String(error?.message || "");
-            const isNetworkError =
-                error?.name === "TypeError" ||
-                /failed to fetch|networkerror|load failed/i.test(rawMsg);
-
             setError(
-                isNetworkError
-                    ? "Unable to reach the SecureVoiceBank backend. Verify the backend server is running and try again."
-                    : rawMsg || "Unable to connect to SecureVoiceBank backend."
+                error.message ||
+                "Unable to connect to SecureVoiceBank backend."
             );
 
         } finally {

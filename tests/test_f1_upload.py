@@ -1,13 +1,11 @@
 import json
-import os
 import time
 from pathlib import Path
 import httpx
 from playwright.sync_api import sync_playwright
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-BASE_URL = os.getenv("SVB_BASE_URL", "http://127.0.0.1:5173")
-AUDIO_DIR = PROJECT_ROOT / "tests" / "audio"
+BASE_URL = "http://127.0.0.1:5173"
+AUDIO_DIR = Path("/home/user3/SecureVoiceBank-AI/tests/audio")
 
 
 def run_api_tests():

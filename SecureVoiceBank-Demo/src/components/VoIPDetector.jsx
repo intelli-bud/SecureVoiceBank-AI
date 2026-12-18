@@ -4,7 +4,7 @@ import {
     isHistoryAutoSaveEnabled,
     isConfidenceVisible,
 } from "../utils/history";
-import { getApiUrl, getIceServers, getWsUrl } from "../utils/api";
+import { getApiUrl, getWsUrl } from "../utils/api";
 import {
     requestMicrophoneStream,
     formatMicrophoneError,
@@ -202,9 +202,6 @@ function VoIPDetector() {
     const voipFinalizeTimerRef = useRef(null);
     const durationTimerRef = useRef(null);
     const diagTimerRef = useRef(null);
-    const iceRestartTimerRef = useRef(null);
-    const iceDropTimerRef = useRef(null);
-    const callRoleRef = useRef("unknown");
 
     const syncDiagnosticsSnapshot = () => {
         if (!IS_DEV) {
@@ -294,16 +291,6 @@ function VoIPDetector() {
         if (diagTimerRef.current) {
             clearInterval(diagTimerRef.current);
             diagTimerRef.current = null;
-        }
-
-        if (iceRestartTimerRef.current) {
-            clearTimeout(iceRestartTimerRef.current);
-            iceRestartTimerRef.current = null;
-        }
-
-        if (iceDropTimerRef.current) {
-            clearTimeout(iceDropTimerRef.current);
-            iceDropTimerRef.current = null;
         }
 
         // Invalidate all pending detection requests
@@ -1040,24 +1027,14 @@ function VoIPDetector() {
         }
     };
 
-    const createPeerConnection = (sessionId, iceServers) => {
+    const createPeerConnection = (sessionId) => {
         const peerConnection = new RTCPeerConnection({
-            iceServers:
-                Array.isArray(iceServers) && iceServers.length > 0
-                    ? iceServers
-                    : [{ urls: "stun:stun.l.google.com:19302" }],
+            iceServers: [
+                {
+                    urls: "stun:stun.l.google.com:19302",
+                },
+            ],
         });
-
-        const clearIceTimers = () => {
-            if (iceRestartTimerRef.current) {
-                clearTimeout(iceRestartTimerRef.current);
-                iceRestartTimerRef.current = null;
-            }
-            if (iceDropTimerRef.current) {
-                clearTimeout(iceDropTimerRef.current);
-                iceDropTimerRef.current = null;
-            }
-        };
 
         peerConnection.onicecandidate = (event) => {
             if (
@@ -1075,70 +1052,6 @@ function VoIPDetector() {
         };
 
         peerConnection.oniceconnectionstatechange = () => {
-            if (sessionId !== callSessionRef.current || endingCallRef.current) {
-                return;
-            }
-            const iceState = peerConnection.iceConnectionState;
-
-            if (iceState === "connected" || iceState === "completed") {
-                clearIceTimers();
-                setIsConnected(true);
-                setIsConnecting(false);
-                setConnectionState("connected");
-            } else if (iceState === "disconnected") {
-                setConnectionState("reconnecting");
-                setIsConnecting(true);
-                if (!iceRestartTimerRef.current && callRoleRef.current === "caller") {
-                    iceRestartTimerRef.current = setTimeout(async () => {
-                        iceRestartTimerRef.current = null;
-                        if (
-                            sessionId !== callSessionRef.current ||
-                            endingCallRef.current ||
-                            peerConnection.iceConnectionState === "connected" ||
-                            peerConnection.iceConnectionState === "completed"
-                        ) {
-                            return;
-                        }
-                        try {
-                            if (typeof peerConnection.restartIce === "function") {
-                                peerConnection.restartIce();
-                            }
-                            const offer = await peerConnection.createOffer({ iceRestart: true });
-                            await peerConnection.setLocalDescription(offer);
-                            if (websocketRef.current?.readyState === WebSocket.OPEN) {
-                                websocketRef.current.send(
-                                    JSON.stringify({ type: "offer", offer })
-                                );
-                            }
-                        } catch (restartErr) {
-                            console.warn("ICE restart attempt failed:", restartErr);
-                        }
-                    }, 2500);
-                }
-                if (!iceDropTimerRef.current) {
-                    iceDropTimerRef.current = setTimeout(() => {
-                        iceDropTimerRef.current = null;
-                        if (
-                            sessionId !== callSessionRef.current ||
-                            endingCallRef.current
-                        ) {
-                            return;
-                        }
-                        if (
-                            peerConnection.iceConnectionState === "disconnected" ||
-                            peerConnection.iceConnectionState === "failed"
-                        ) {
-                            setError("Call dropped due to network interruption.");
-                            finalizeVoipSession({ skipWait: true, preserveError: true });
-                        }
-                    }, 12000);
-                }
-            } else if (iceState === "failed") {
-                clearIceTimers();
-                setError("WebRTC media connection failed. Check network or TURN server settings.");
-                finalizeVoipSession({ skipWait: true, preserveError: true });
-            }
-
             syncDiagnosticsSnapshot();
         };
 
@@ -1338,17 +1251,12 @@ function VoIPDetector() {
             setIsConnecting(true);
             setConnectionState("connecting");
             setCallRole("unknown");
-            callRoleRef.current = "unknown";
 
             voipSessionResultsRef.current = [];
             voipSessionStartRef.current = null;
             voipHistorySavedRef.current = false;
 
-            const iceServers = await getIceServers();
-            if (sessionId !== callSessionRef.current) {
-                return;
-            }
-            const peerConnection = createPeerConnection(sessionId, iceServers);
+            const peerConnection = createPeerConnection(sessionId);
 
             if (IS_DEV && !diagTimerRef.current) {
                 diagTimerRef.current = setInterval(syncDiagnosticsSnapshot, 500);
@@ -1372,11 +1280,7 @@ function VoIPDetector() {
 
                 const message = JSON.parse(event.data);
 
-                if (
-                    message.type === "room-full" ||
-                    message.type === "room-limit" ||
-                    message.type === "invalid-room"
-                ) {
+                if (message.type === "room-full" || message.type === "room-limit") {
                     setError(message.message || "This call room is currently unavailable.");
                     cleanup({ preserveError: true });
                     return;
@@ -1384,7 +1288,6 @@ function VoIPDetector() {
 
                 if (message.type === "waiting") {
                     setCallRole("caller");
-                    callRoleRef.current = "caller";
                     setConnectionState("waiting");
                     setIsConnecting(true);
                     return;
@@ -1392,7 +1295,6 @@ function VoIPDetector() {
 
                 if (message.type === "peer-present") {
                     setCallRole("participant");
-                    callRoleRef.current = "participant";
                     setConnectionState("connecting");
                     setIsConnecting(true);
                     return;
@@ -1400,7 +1302,6 @@ function VoIPDetector() {
 
                 if (message.type === "peer-joined") {
                     setCallRole("caller");
-                    callRoleRef.current = "caller";
                     setConnectionState("connecting");
 
                     try {
@@ -1431,7 +1332,6 @@ function VoIPDetector() {
 
                 if (message.type === "offer") {
                     setCallRole("participant");
-                    callRoleRef.current = "participant";
                     if (hasPrivacyConsentRef.current) {
                         setShowCallShieldPanel(true);
                     }
@@ -2044,12 +1944,10 @@ function VoIPDetector() {
                     <div className="connection-title">
                         {connectionState === "waiting"
                             ? "Waiting for participant..."
-                            : connectionState === "reconnecting"
-                                ? "Network interrupted — reconnecting voice channel..."
-                                : isConnected
-                                    ? "Voice channel active — monitoring incoming audio"
-                                    : isConnecting
-                                        ? "Establishing WebRTC connection..."
+                            : isConnected
+                                ? "Voice channel active — monitoring incoming audio"
+                                : isConnecting
+                                    ? "Establishing WebRTC connection..."
                                     : "Ready to connect"}
                     </div>
 
@@ -2442,22 +2340,18 @@ function VoIPDetector() {
                             </div>
 
                             <div className="callshield-header-right">
-                                <div className={`callshield-status ${providerWarning && callShieldStatus !== "disabled" ? "degraded" : callShieldStatus}`}>
+                                <div className={`callshield-status ${callShieldStatus}`}>
                                     {callShieldStatus === "disabled"
                                         ? "OFF"
-                                        : callShieldStatus === "degraded" && providerWarning
-                                            ? "VOSK + LOCAL RULES"
+                                        : callShieldStatus === "analyzed"
+                                            ? "ANALYZED"
                                             : callShieldStatus === "degraded"
                                                 ? "VOSK FALLBACK"
-                                                : providerWarning
-                                                    ? "LOCAL RULES FALLBACK"
-                                                    : callShieldStatus === "analyzed"
-                                                        ? "ANALYZED"
-                                                        : callShieldStatus === "reconnecting"
-                                                            ? "RECONNECTING"
-                                                            : callShieldStatus === "connected"
-                                                                ? "MONITORING"
-                                                                : "STANDBY"}
+                                                : callShieldStatus === "reconnecting"
+                                                    ? "RECONNECTING"
+                                                    : callShieldStatus === "connected"
+                                                        ? "MONITORING"
+                                                        : "STANDBY"}
                                 </div>
 
                                 <button

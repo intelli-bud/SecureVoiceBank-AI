@@ -39,16 +39,18 @@ from playwright.sync_api import sync_playwright
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 START_SCRIPT = PROJECT_ROOT / "start_securevoicebank.sh"
-FFMPEG_BIN = Path(shutil.which("ffmpeg") or "ffmpeg")
-FFPROBE_BIN = Path(shutil.which("ffprobe") or "ffprobe")
+CONDA_BIN = Path("/home/user3/miniconda3/envs/securevoicebank-gpu/bin")
+CONDA_PYTHON = CONDA_BIN / "python"
+FFMPEG_BIN = CONDA_BIN / "ffmpeg" if (CONDA_BIN / "ffmpeg").exists() else Path(shutil.which("ffmpeg") or "ffmpeg")
+FFPROBE_BIN = CONDA_BIN / "ffprobe" if (CONDA_BIN / "ffprobe").exists() else Path(shutil.which("ffprobe") or "ffprobe")
 
 REAL_HUMAN_DIR = PROJECT_ROOT / "demo_samples" / "custom" / "real_human"
 AI_CLONE_DIR = PROJECT_ROOT / "demo_samples" / "custom" / "ai_clone"
 SYNTHETIC_AUDIO_DIR = PROJECT_ROOT / "tests" / "audio"
 OUT_DIR = PROJECT_ROOT / "demo_output" / "eval"
 
-BASE_URL = os.getenv("SVB_BASE_URL", "http://127.0.0.1:5173")
-API_BASE = os.getenv("SVB_API_URL", "http://127.0.0.1:8000")
+BASE_URL = "http://localhost:5173"
+API_BASE = "http://127.0.0.1:8000"
 AI_THRESHOLD = 45.0
 AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".aac", ".webm", ".opus"}
 

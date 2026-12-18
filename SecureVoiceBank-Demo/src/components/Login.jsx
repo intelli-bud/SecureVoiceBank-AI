@@ -105,7 +105,7 @@ function Login({ onLogin, onCreateAccount }) {
                             </strong>
 
                             <span>
-                                DF-Arena 1B · Local Voice Authenticity
+                                DF-Arena 1B · CUDA accelerated
                             </span>
                         </div>
 

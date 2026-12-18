@@ -56,17 +56,9 @@ from utils.audio_utils import (
     condition_waveform,
     decode_and_prepare_audio_with_metadata,
 )
-from utils.security import rate_limiter
 
 EVAL_AUDIO_DIR = PROJECT_ROOT / "demo_output" / "eval_audio"
 CLIENT: TestClient | None = None
-
-
-@pytest.fixture(autouse=True)
-def _reset_rate_limiter_per_test():
-    rate_limiter.reset()
-    yield
-    rate_limiter.reset()
 
 
 @pytest.fixture(scope="module", autouse=True)

@@ -1,51 +1,57 @@
 # =========================================================
-# SecureVoiceBank Backend — Pinned Dependencies (CPU Default)
-# Python 3.11+
-#
-# Standard CPU install (Windows / macOS / Linux):
-#   pip install -r SecureVoiceBank-Backend/requirements.txt
-#
-# Smaller Linux CPU-only PyTorch wheels (recommended for CPU servers/Docker):
-#   pip install --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu torchaudio==2.11.1+cpu
-#   pip install -r SecureVoiceBank-Backend/requirements.txt
-#
-# NVIDIA CUDA GPU install (see requirements-gpu.txt):
-#   pip install -r SecureVoiceBank-Backend/requirements-gpu.txt
+# SecureVoiceBank BACKEND
+# Python 3.11
 # =========================================================
 
-# Web API & ASGI Server
-fastapi==0.167.0
-uvicorn[standard]==0.56.0
-python-multipart==0.0.34
-websockets==17.4
+# -------------------------
+# Web API
+# -------------------------
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+python-multipart==0.0.32
 
-# Configuration
-python-dotenv==1.2.4
+# -------------------------
+# Environment / Configuration
+# -------------------------
+python-dotenv==1.2.3
 
-# PyTorch / Audio ML (CPU default; override with requirements-gpu.txt for CUDA)
-torch==2.11.0
-torchaudio==2.11.1
+# -------------------------
+# PyTorch / Audio ML
+# -------------------------
+torch==2.11.0+cu128
+torchaudio==2.11.0+cu128
 
+# -------------------------
 # Voice Activity Detection
-silero-vad==6.3
+# -------------------------
+silero-vad==6.2.1
 
-# Hugging Face / DF-Arena 1B
-huggingface-hub==2.7.0
-transformers==5.27.0
-accelerate==1.16.0
-einops==0.8.2
+# -------------------------
+# Hugging Face / DF-Arena
+# -------------------------
+huggingface-hub==1.31.0
+transformers==5.17.0
+accelerate==1.15.0
 
-# Audio Decoding & Signal Processing (includes PyAV/FFmpeg libraries)
-av==18.1.1
+# -------------------------
+# Audio Processing
+# -------------------------
 librosa==0.11.0
-soundfile==0.14.0
 numpy==2.4.6
 scipy==1.17.1
 
-# CallShield — Speech-to-Text (Deepgram primary + Vosk offline fallback)
-deepgram-sdk==7.22.0
-vosk==0.3.45
+# -------------------------
+# CallShield — Speech-to-Text
+# -------------------------
+deepgram-sdk==7.9.0
 
-# CallShield — Cloud AI Providers (optional; deterministic local rules always available)
+# -------------------------
+# CallShield — AI Analysis
+# -------------------------
+google-genai==2.24.0
 groq==1.7.0
-google-genai==3.9.0
+
+# -------------------------
+# Developer / Microphone Test
+# -------------------------
+sounddevice==0.5.6
