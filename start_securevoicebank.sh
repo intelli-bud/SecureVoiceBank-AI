@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_ROOT="/home/user3/SecureVoiceBank-AI"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="${SVB_PROJECT_ROOT:-$SCRIPT_DIR}"
 BACKEND_DIR="$PROJECT_ROOT/SecureVoiceBank-Backend"
 FRONTEND_DIR="$PROJECT_ROOT/SecureVoiceBank-Demo"
 
-CONDA_ENV_BIN="/home/user3/miniconda3/envs/securevoicebank-gpu/bin"
-PYTHON_BIN="$CONDA_ENV_BIN/python"
-NPM_BIN="$CONDA_ENV_BIN/npm"
+PYTHON_BIN="${SVB_PYTHON:-$PROJECT_ROOT/.venv/bin/python}"
+if [[ ! -x "$PYTHON_BIN" ]]; then
+    PYTHON_BIN="$(command -v python3 || command -v python || true)"
+fi
+NPM_BIN="${SVB_NPM:-$(command -v npm || true)}"
+NODE_BIN="${SVB_NODE:-$(command -v node || true)}"
 
-BACKEND_HOST="127.0.0.1"
-BACKEND_PORT="8000"
-FRONTEND_HOST="127.0.0.1"
-FRONTEND_PORT="5173"
+BACKEND_HOST="${SVB_BACKEND_HOST:-127.0.0.1}"
+BACKEND_PORT="${SVB_BACKEND_PORT:-8000}"
+FRONTEND_HOST="${SVB_FRONTEND_HOST:-127.0.0.1}"
+FRONTEND_PORT="${SVB_FRONTEND_PORT:-5173}"
 
-RUN_DIR="/tmp/securevoicebank-${USER:-user3}"
+RUN_DIR="${SVB_RUN_DIR:-/tmp/securevoicebank-${USER:-local}}"
 BACKEND_PID_FILE="$RUN_DIR/backend.pid"
 FRONTEND_PID_FILE="$RUN_DIR/frontend.pid"
 BACKEND_LOG="$RUN_DIR/backend.log"
@@ -22,8 +26,6 @@ FRONTEND_LOG="$RUN_DIR/frontend.log"
 
 mkdir -p "$RUN_DIR"
 chmod 700 "$RUN_DIR"
-
-export PATH="$CONDA_ENV_BIN:$PATH"
 
 is_pid_running() {
     local pid="$1"
@@ -167,7 +169,7 @@ start_frontend() {
     echo "[frontend] Starting React Vite server on http://$FRONTEND_HOST:$FRONTEND_PORT ..."
     (
         cd "$FRONTEND_DIR"
-        setsid "$CONDA_ENV_BIN/node" "$FRONTEND_DIR/node_modules/vite/bin/vite.js" \
+        setsid "$NODE_BIN" "$FRONTEND_DIR/node_modules/vite/bin/vite.js" \
             --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort \
             </dev/null >>"$FRONTEND_LOG" 2>&1 &
         echo $! > "$FRONTEND_PID_FILE"
@@ -214,8 +216,8 @@ show_status() {
     echo "Logs:"
     echo "  Backend : $BACKEND_LOG"
     echo "  Frontend: $FRONTEND_LOG"
-    echo "SSH Port Forwarding (run on your local machine if not auto-forwarded by VS Code):"
-    echo "  ssh -L 5173:127.0.0.1:5173 -L 8000:127.0.0.1:8000 user3@10.10.180.5"
+    echo "SSH Port Forwarding (if running on a remote host):"
+    echo "  ssh -L ${FRONTEND_PORT}:127.0.0.1:${FRONTEND_PORT} -L ${BACKEND_PORT}:127.0.0.1:${BACKEND_PORT} <user>@<server-host>"
 }
 
 ACTION="${1:-start}"

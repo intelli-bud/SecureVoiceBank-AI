@@ -4,9 +4,10 @@ import time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-BASE_URL = "http://localhost:5173"
-AUDIO_DIR = Path("/home/user3/SecureVoiceBank-AI/tests/audio").resolve()
-START_SCRIPT = "/home/user3/SecureVoiceBank-AI/start_securevoicebank.sh"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+BASE_URL = os.getenv("SVB_BASE_URL", "http://localhost:5173")
+AUDIO_DIR = (PROJECT_ROOT / "tests" / "audio").resolve()
+START_SCRIPT = str(PROJECT_ROOT / "start_securevoicebank.sh")
 
 
 def launch_peer(playwright, wav_name: str, user_name: str, user_email: str):

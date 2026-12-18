@@ -4,9 +4,11 @@ from pathlib import Path
 import tempfile
 
 import torch
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Request
 
 from audio.vad import detect_speech
+from config import get_rate_limit_config, get_upload_limits
+from models.detector import GPUMemoryError
 from models.shared import detector
 from utils.audio_utils import (
     analyze_audio_quality,
@@ -15,6 +17,11 @@ from utils.audio_utils import (
     extract_natural_speech,
 )
 from utils.logging_utils import log_diagnostic
+from utils.security import (
+    get_client_ip,
+    rate_limiter,
+    validate_audio_upload_filename,
+)
 
 
 router = APIRouter()
@@ -51,6 +58,17 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
         raise HTTPException(
             status_code=400,
             detail="Audio file is empty.",
+        )
+
+    duration_s = len(audio) / float(sample_rate)
+    max_duration_s = get_upload_limits()["max_upload_duration_seconds"]
+    if duration_s > max_duration_s:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Audio duration ({duration_s:.1f}s) exceeds maximum allowed "
+                f"limit of {int(max_duration_s)} seconds."
+            ),
         )
 
     # Detect speech regions using pause-preserving Silero VAD
@@ -141,11 +159,28 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
 
 
 @router.post("/detect")
-async def detect_voice(file: UploadFile = File(...)):
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No audio file provided.")
+async def detect_voice(request: Request, file: UploadFile = File(...)):
+    rl_cfg = get_rate_limit_config()
+    if rl_cfg["enabled"]:
+        client_key = f"detect:{get_client_ip(request)}"
+        allowed, retry_after = rate_limiter.check(
+            client_key,
+            limit=rl_cfg["detect_per_minute"],
+            window_seconds=rl_cfg["window_seconds"],
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded for audio analysis. Please wait before retrying.",
+                headers={"Retry-After": str(retry_after)},
+            )
 
-    input_suffix = Path(file.filename).suffix or ".webm"
+    safe_filename, input_suffix = validate_audio_upload_filename(
+        file.filename,
+        allow_live_containers=False,
+    )
+    limits = get_upload_limits()
+    max_bytes = limits["max_upload_bytes"]
 
     temp_input = tempfile.NamedTemporaryFile(
         suffix=input_suffix,
@@ -161,11 +196,14 @@ async def detect_voice(file: UploadFile = File(...)):
             if not chunk:
                 break
             total_bytes += len(chunk)
-            if total_bytes > MAX_UPLOAD_BYTES:
+            if total_bytes > max_bytes:
                 temp_input.close()
                 raise HTTPException(
                     status_code=413,
-                    detail="Audio file is too large. Maximum supported file size is 20 MB.",
+                    detail=(
+                        f"Audio file is too large. Maximum supported file size is "
+                        f"{limits['max_upload_mb']:.0f} MB."
+                    ),
                 )
             temp_input.write(chunk)
 
@@ -180,17 +218,23 @@ async def detect_voice(file: UploadFile = File(...)):
             _process_upload_detection,
             input_path,
             input_suffix,
-            file.filename,
+            safe_filename,
         )
 
     except HTTPException:
         raise
 
+    except GPUMemoryError as oom_error:
+        raise HTTPException(
+            status_code=503,
+            detail=str(oom_error),
+        ) from oom_error
+
     except Exception as error:
         log_diagnostic(
             "upload_detection_internal_error",
             level=logging.ERROR,
-            filename=file.filename,
+            filename=safe_filename,
             error=str(error),
         )
         raise HTTPException(

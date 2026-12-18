@@ -1,6 +1,8 @@
 import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from utils.security import validate_room_id
+
 
 router = APIRouter()
 
@@ -86,6 +88,16 @@ async def websocket_endpoint(
     websocket: WebSocket,
     room_id: str
 ):
+    try:
+        room_id = validate_room_id(room_id)
+    except ValueError:
+        await websocket.accept()
+        await websocket.send_json({
+            "type": "invalid-room",
+            "message": "Invalid room code. Use only letters, numbers, hyphens, and underscores (max 64 chars).",
+        })
+        await websocket.close(code=4003, reason="Invalid room ID")
+        return
 
     existing_connections = await manager.connect(
         websocket,
@@ -130,6 +142,10 @@ async def websocket_endpoint(
                 break
             message = json.loads(raw_text)
             message_type = message.get("type")
+
+            if message_type == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
 
             if message_type in [
                 "offer",

@@ -6,8 +6,9 @@ from playwright.sync_api import sync_playwright
 
 from test_f3_voip_core import launch_peer, get_debug, get_history
 
-ENV_PATH = Path("/home/user3/SecureVoiceBank-AI/SecureVoiceBank-Backend/.env")
-START_SCRIPT = "/home/user3/SecureVoiceBank-AI/start_securevoicebank.sh"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ENV_PATH = PROJECT_ROOT / "SecureVoiceBank-Backend" / ".env"
+START_SCRIPT = str(PROJECT_ROOT / "start_securevoicebank.sh")
 
 
 def run_launcher(action: str):
@@ -25,7 +26,7 @@ def test_real_env_vosk_and_invalid_groq_fallback():
         ENV_PATH.write_text(
             "DEEPGRAM_API_KEY=\n"
             "SCAM_AI_PROVIDER=groq\n"
-            "GROQ_API_KEY=gsk_invalid_fallback_test_key_0000000000\n"
+            "GROQ_API_KEY=invalid-fallback-test-key\n"
             "GROQ_MODEL=openai/gpt-oss-20b\n"
         )
         run_launcher("restart")

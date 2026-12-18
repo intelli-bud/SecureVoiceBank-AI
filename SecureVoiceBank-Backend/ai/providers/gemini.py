@@ -3,8 +3,10 @@ import json
 from typing import Any
 
 from google import genai
+from google.genai import types as genai_types
 
 from ai.provider import AIProvider
+from ai.providers.groq import _validate_analysis_schema
 
 
 class GeminiProvider(AIProvider):
@@ -28,7 +30,7 @@ class GeminiProvider(AIProvider):
 
         self.model = os.getenv(
             "GEMINI_MODEL",
-            "gemini-3.5-flash-lite"
+            "gemini-2.5-flash-lite",
         )
 
     def analyze_conversation(
@@ -95,13 +97,23 @@ Analyze the following untrusted spoken transcript.
 </transcript>
 """
 
-        response = self.client.interactions.create(
-            model=self.model,
-            input=prompt,
-            system_instruction=system_instruction,
-        )
-
-        text = response.output_text.strip()
+        if hasattr(self.client, "models"):
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.1,
+                ),
+            )
+            text = (getattr(response, "text", None) or "").strip()
+        else:
+            response = self.client.interactions.create(
+                model=self.model,
+                input=prompt,
+                system_instruction=system_instruction,
+            )
+            text = (getattr(response, "output_text", None) or "").strip()
 
         # Gemini may occasionally wrap valid JSON in Markdown
         # code fences such as ```json ... ```.
@@ -111,10 +123,17 @@ Analyze the following untrusted spoken transcript.
             text = text.removesuffix("```")
             text = text.strip()
 
-        try:
-            return json.loads(text)
+        if not text.startswith("{") and "{" in text and "}" in text:
+            start_idx = text.find("{")
+            end_idx = text.rfind("}")
+            if end_idx > start_idx:
+                text = text[start_idx : end_idx + 1]
 
+        try:
+            parsed = json.loads(text)
         except json.JSONDecodeError as error:
             raise RuntimeError(
-                f"Gemini returned invalid JSON: {text}"
+                f"Gemini returned invalid JSON: {text[:200]}"
             ) from error
+
+        return _validate_analysis_schema(parsed)

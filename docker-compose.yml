@@ -1,0 +1,66 @@
+# ==============================================================================
+# SecureVoiceBank — Docker Compose (CPU Default)
+#
+# Usage (CPU):
+#   docker compose up --build
+#
+# Usage (NVIDIA GPU — see docker-compose.gpu.yml):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+#
+# Production HTTPS Note:
+#   Browsers require HTTPS (or localhost) for WebRTC & microphone capture.
+#   Place a TLS-terminating reverse proxy (Caddy / Nginx / Cloudflare / ALB)
+#   in front of port 8080 and set SVB_CORS_ORIGINS to your https:// origin.
+# ==============================================================================
+
+services:
+  backend:
+    build:
+      context: ./SecureVoiceBank-Backend
+      dockerfile: Dockerfile
+    image: securevoicebank-backend:cpu
+    restart: unless-stopped
+    env_file:
+      - path: ./SecureVoiceBank-Backend/.env
+        required: false
+    environment:
+      SVB_DEVICE: ${SVB_DEVICE:-cpu}
+      SVB_MODEL_DTYPE: ${SVB_MODEL_DTYPE:-fp32}
+      SVB_CORS_ORIGINS: ${SVB_CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173}
+      HF_HOME: /models/hf_cache
+      VOSK_MODEL_PATH: /models/vosk/vosk-model-small-en-us-0.15
+    volumes:
+      - svb_hf_cache:/models/hf_cache
+      - svb_vosk_cache:/models/vosk
+    ports:
+      - "${SVB_BACKEND_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 180s
+      retries: 3
+
+  frontend:
+    build:
+      context: ./SecureVoiceBank-Demo
+      dockerfile: Dockerfile
+    image: securevoicebank-frontend:latest
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${SVB_FRONTEND_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  svb_hf_cache:
+    name: securevoicebank_hf_cache
+  svb_vosk_cache:
+    name: securevoicebank_vosk_cache

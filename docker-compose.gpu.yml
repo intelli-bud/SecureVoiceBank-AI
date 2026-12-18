@@ -1,0 +1,27 @@
+# ==============================================================================
+# SecureVoiceBank — NVIDIA GPU Compose Override
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up --build
+#
+# Requirements:
+#   - NVIDIA GPU (>= 6 GB VRAM for fp16, >= 8.5 GB VRAM for fp32)
+#   - NVIDIA Container Toolkit installed on the Docker host
+# ==============================================================================
+
+services:
+  backend:
+    build:
+      context: ./SecureVoiceBank-Backend
+      dockerfile: Dockerfile.gpu
+    image: securevoicebank-backend:gpu
+    environment:
+      SVB_DEVICE: ${SVB_DEVICE:-auto}
+      SVB_MODEL_DTYPE: ${SVB_MODEL_DTYPE:-auto}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

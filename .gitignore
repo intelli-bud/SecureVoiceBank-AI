@@ -7,9 +7,7 @@
 !**/.env.example
 
 # Python environments and caches
-.venv
 .venv/
-venv
 venv/
 __pycache__/
 *.py[cod]
@@ -23,44 +21,27 @@ vosk-model*/
 *.onnx
 *.safetensors
 *.bin
+*.pt
+*.pth
+*.ckpt
 
-# Test fixtures and generated audio
+# Test fixtures, outputs, and reports
 tests/audio/
 demo_samples/
 demo_output/
 test-results/
 playwright-report/
 
-# Node build outputs and logs
-SecureVoiceBank-Demo/dist/
-*.log
-.DS_Store
-
-# Python cache
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-
-# Node dependencies
+# Node dependencies and build outputs
 node_modules/
+SecureVoiceBank-Demo/dist/
 
-# API keys and secrets
-.env
-.env.*
-!.env.example
-
-# Virtual environments
-venv/
-.venv/
-
-# Temporary files
+# Logs, swap files, and OS artifacts
 *.log
 *.bak
 *.tmp
-
-# Model weights
-*.pt
-*.pth
-*.ckpt
-*.safetensors
+*.swp
+*.swo
+..gitignore.swp
+.DS_Store
+Thumbs.db

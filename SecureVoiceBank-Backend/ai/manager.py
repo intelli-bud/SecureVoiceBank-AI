@@ -9,23 +9,41 @@ from ai.local_rules import analyze_with_local_rules
 from ai.provider import AIProvider
 from ai.providers.gemini import GeminiProvider
 from ai.providers.groq import GroqProvider
+from config import get_ai_retry_config
+from utils.security import sanitize_secret_text
 
 _BACKEND_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(_BACKEND_ENV_PATH)
 
 _RISK_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
 
+_TRANSIENT_ERROR_TOKENS = (
+    "429",
+    "rate limit",
+    "rate_limit",
+    "too many requests",
+    "500",
+    "502",
+    "503",
+    "504",
+    "timeout",
+    "timed out",
+    "temporarily unavailable",
+    "connection",
+)
+
+
+def _is_transient_provider_error(error: Exception) -> bool:
+    msg = str(error).lower()
+    status_code = getattr(error, "status_code", None)
+    if status_code in {408, 429, 500, 502, 503, 504}:
+        return True
+    return any(tok in msg for tok in _TRANSIENT_ERROR_TOKENS)
+
 
 def _sanitize_error_message(error: Exception) -> str:
     msg = str(error).strip() or type(error).__name__
-    # Never echo secret keys even if an SDK includes headers/tokens in exceptions
-    for env_key in ("GROQ_API_KEY", "GEMINI_API_KEY", "DEEPGRAM_API_KEY"):
-        secret = os.getenv(env_key, "")
-        if secret and secret in msg:
-            msg = msg.replace(secret, "[REDACTED]")
-    if len(msg) > 180:
-        msg = msg[:177] + "..."
-    return msg
+    return sanitize_secret_text(msg, max_len=180)
 
 
 class AIManager:
@@ -120,8 +138,47 @@ class AIManager:
                 "latency_ms": latency_ms,
             }
 
+        retry_cfg = get_ai_retry_config()
+        max_retries = retry_cfg["max_retries"]
+        base_delay_s = retry_cfg["base_delay_s"]
+        last_error: Exception | None = None
+        cloud_result = None
+
+        for attempt in range(max_retries + 1):
+            try:
+                cloud_result = self.provider.analyze_conversation(conversation)
+                last_error = None
+                break
+            except Exception as error:
+                last_error = error
+                if attempt < max_retries and _is_transient_provider_error(error):
+                    delay = min(4.0, base_delay_s * (2 ** attempt))
+                    print(
+                        f"CALLSHIELD CLOUD PROVIDER TRANSIENT ERROR ({self.provider_name}, "
+                        f"attempt {attempt + 1}/{max_retries + 1}): {_sanitize_error_message(error)} "
+                        f"— retrying in {delay:.2f}s"
+                    )
+                    time.sleep(delay)
+                    continue
+                break
+
+        if last_error is not None or cloud_result is None:
+            latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+            err_msg = _sanitize_error_message(last_error or RuntimeError("Empty provider response."))
+            print(f"CALLSHIELD CLOUD PROVIDER ERROR ({self.provider_name}): {err_msg}")
+            return {
+                "risk_level": local_result["risk_level"],
+                "risk_score": local_result["risk_score"],
+                "reasons": local_result["reasons"],
+                "recommendation": local_result["recommendation"],
+                "provider": "local-rules",
+                "fallback_used": True,
+                "provider_error": err_msg,
+                "provider_warning": f"{self.provider_name.upper()} failed ({err_msg}); showing local security rules assessment.",
+                "latency_ms": latency_ms,
+            }
+
         try:
-            cloud_result = self.provider.analyze_conversation(conversation)
             latency_ms = round((time.perf_counter() - t0) * 1000, 1)
 
             cloud_level = str(cloud_result.get("risk_level", "LOW")).upper()

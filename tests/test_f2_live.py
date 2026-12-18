@@ -1,9 +1,11 @@
+import os
 import time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-BASE_URL = "http://localhost:5173"
-AUDIO_DIR = Path("/home/user3/SecureVoiceBank-AI/tests/audio").resolve()
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+BASE_URL = os.getenv("SVB_BASE_URL", "http://localhost:5173")
+AUDIO_DIR = (PROJECT_ROOT / "tests" / "audio").resolve()
 
 
 def login_and_open_live(page):
