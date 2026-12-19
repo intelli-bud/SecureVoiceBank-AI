@@ -7,8 +7,6 @@ from dotenv import load_dotenv
 
 from ai.local_rules import analyze_with_local_rules
 from ai.provider import AIProvider
-from ai.providers.gemini import GeminiProvider
-from ai.providers.groq import GroqProvider
 
 _BACKEND_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(_BACKEND_ENV_PATH)
@@ -61,9 +59,11 @@ class AIManager:
     ) -> AIProvider:
 
         if provider_name == "gemini":
+            from ai.providers.gemini import GeminiProvider
             return GeminiProvider()
 
         if provider_name == "groq":
+            from ai.providers.groq import GroqProvider
             return GroqProvider()
 
         raise ValueError(

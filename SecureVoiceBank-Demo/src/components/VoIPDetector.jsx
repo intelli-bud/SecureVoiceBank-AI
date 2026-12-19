@@ -10,6 +10,11 @@ import {
     formatMicrophoneError,
     getMicrophoneProcessingInfo,
 } from "../utils/microphone";
+import {
+    float32ToFloatWavBlob,
+    float32ToInt16Buffer,
+    mungeOpusSdp,
+} from "../utils/audioEncode";
 import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
     Phone,
@@ -84,6 +89,7 @@ function VoIPDetector() {
     const [isMuted, setIsMuted] = useState(false);
 
     const [isIncomingMuted, setIsIncomingMuted] = useState(false);
+    const incomingMutedRef = useRef(false);
     const [isDetectorEnabled, setIsDetectorEnabled] = useState(true);
     const [isCallShieldEnabled, setIsCallShieldEnabled] = useState(true);
     const callShieldEnabledRef = useRef(true);
@@ -409,6 +415,7 @@ function VoIPDetector() {
         setIsConnecting(false);
         setIsMuted(false);
         setIsIncomingMuted(false);
+        incomingMutedRef.current = false;
         setCallDurationSeconds(0);
         setVoiceStatus("standby");
         setLiveVerdict(null);
@@ -474,54 +481,24 @@ function VoIPDetector() {
         localStreamRef.current = stream;
 
         stream.getTracks().forEach((track) => {
-            peerConnection.addTrack(track, stream);
+            const sender = peerConnection.addTrack(track, stream);
+            // Request high-bitrate Opus (128 kbps) on the RTCRtpSender so WebRTC
+            // preserves voice fidelity instead of dropping to ~24-29 kbps low-bitrate mode.
+            if (track.kind === "audio" && sender?.getParameters && sender?.setParameters) {
+                try {
+                    const params = sender.getParameters();
+                    if (!params.encodings || params.encodings.length === 0) {
+                        params.encodings = [{}];
+                    }
+                    params.encodings[0].maxBitrate = 128000;
+                    sender.setParameters(params).catch(() => {});
+                } catch {
+                    // Some browsers ignore maxBitrate before SDP negotiation; mungeOpusSdp also enforces it
+                }
+            }
         });
 
         return stream;
-    };
-
-    const float32ToWavBlob = (samples, sampleRate) => {
-        const buffer = new ArrayBuffer(44 + samples.length * 2);
-        const view = new DataView(buffer);
-
-        const writeString = (offset, string) => {
-            for (let i = 0; i < string.length; i++) {
-                view.setUint8(offset + i, string.charCodeAt(i));
-            }
-        };
-
-        writeString(0, "RIFF");
-        view.setUint32(4, 36 + samples.length * 2, true);
-        writeString(8, "WAVE");
-        writeString(12, "fmt ");
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true);
-        view.setUint16(22, 1, true);
-        view.setUint32(24, sampleRate, true);
-        view.setUint32(28, sampleRate * 2, true);
-        view.setUint16(32, 2, true);
-        view.setUint16(34, 16, true);
-        writeString(36, "data");
-        view.setUint32(40, samples.length * 2, true);
-
-        let offset = 44;
-        for (let i = 0; i < samples.length; i++) {
-            const sample = Math.max(-1, Math.min(1, samples[i]));
-            const value = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-            view.setInt16(offset, value, true);
-            offset += 2;
-        }
-
-        return new Blob([view], { type: "audio/wav" });
-    };
-
-    const float32ToInt16Buffer = (samples) => {
-        const int16Samples = new Int16Array(samples.length);
-        for (let i = 0; i < samples.length; i++) {
-            const sample = Math.max(-1, Math.min(1, samples[i]));
-            int16Samples[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-        }
-        return int16Samples.buffer;
     };
 
     const connectCallShield = (sessionId) => {
@@ -712,7 +689,7 @@ function VoIPDetector() {
         };
     };
 
-    const analyzeRemoteAudioWindow = async (blob, windowNumber, sessionId) => {
+    const analyzeRemoteAudioWindow = async (blob, windowNumber, sessionId, seq = null) => {
         try {
             voipProcessingRef.current = true;
 
@@ -735,6 +712,9 @@ function VoIPDetector() {
             formData.append("source", "voip");
             if (voipLiveSessionIdRef.current) {
                 formData.append("session_id", voipLiveSessionIdRef.current);
+            }
+            if (typeof seq === "number") {
+                formData.append("seq", String(seq));
             }
 
             const response = await fetch(getApiUrl("/api/live-detect"), {
@@ -862,7 +842,7 @@ function VoIPDetector() {
                 if (!item) {
                     continue;
                 }
-                await analyzeRemoteAudioWindow(item.blob, item.windowNumber, item.sessionId);
+                await analyzeRemoteAudioWindow(item.blob, item.windowNumber, item.sessionId, item.seq);
             }
         } finally {
             remoteProcessingRef.current = false;
@@ -972,14 +952,17 @@ function VoIPDetector() {
                                 );
                                 callShieldConfiguredRef.current = true;
                             }
-                            const pcmBuffer = float32ToInt16Buffer(samples);
-                            callShieldWebSocket.send(pcmBuffer);
+                            // Backpressure guard: drop oldest STT frame if socket buffer exceeds 256 KB
+                            if (callShieldWebSocket.bufferedAmount < 262144) {
+                                const pcmBuffer = float32ToInt16Buffer(samples);
+                                callShieldWebSocket.send(pcmBuffer);
+                            }
                         }
                     }
                     return;
                 }
 
-                // 2. 4-second audio window for DF-Arena 1B
+                // 2. Continuous 2-second lossless Float32 PCM chunks for DF-Arena 1B
                 if (msgType !== "audio") {
                     return;
                 }
@@ -991,11 +974,12 @@ function VoIPDetector() {
                     return;
                 }
 
-                const blob = float32ToWavBlob(samples, sampleRate);
+                const blob = float32ToFloatWavBlob(samples, sampleRate);
                 const windowNumber = remoteWindowNumberRef.current;
+                const seq = typeof event.data?.seq === "number" ? event.data.seq : windowNumber;
                 remoteWindowNumberRef.current += 1;
 
-                // Bound queue to prevent unbounded lag; track skipped windows cleanly
+                // Bound queue to prevent unbounded lag; backend detects seq gap cleanly
                 if (remoteAnalysisQueueRef.current.length >= 3) {
                     remoteAnalysisQueueRef.current.shift();
                     diagRef.current.windowsSkipped += 1;
@@ -1005,6 +989,7 @@ function VoIPDetector() {
                 remoteAnalysisQueueRef.current.push({
                     blob,
                     windowNumber,
+                    seq,
                     sessionId,
                 });
 
@@ -1063,6 +1048,22 @@ function VoIPDetector() {
             if (sessionId !== callSessionRef.current) {
                 return;
             }
+            if (event.track?.kind !== "audio") {
+                return;
+            }
+            // Strictly confirm we are analyzing the REMOTE participant's incoming receiver track
+            const isRemoteReceiverTrack = peerConnection
+                .getReceivers()
+                .some((r) => r.track === event.track);
+            const isLocalTrack = Boolean(
+                localStreamRef.current
+                    ?.getAudioTracks()
+                    ?.some((lt) => lt === event.track)
+            );
+            if (!isRemoteReceiverTrack || isLocalTrack) {
+                console.warn("Ignoring non-remote audio track in VoIPDetector.ontrack");
+                return;
+            }
 
             const remoteStream = event.streams[0] || new MediaStream([event.track]);
             remoteStreamRef.current = remoteStream;
@@ -1070,7 +1071,7 @@ function VoIPDetector() {
             // Attach remote audio to an active playing <audio> element (required by Chrome so WebRTC audio decodes non-silent PCM)
             if (remoteAudioRef.current) {
                 remoteAudioRef.current.srcObject = remoteStream;
-                remoteAudioRef.current.muted = isIncomingMuted;
+                remoteAudioRef.current.muted = incomingMutedRef.current;
                 remoteAudioRef.current.play().catch((err) => {
                     console.log("Autoplay waiting for user interaction:", err);
                 });
@@ -1142,7 +1143,11 @@ function VoIPDetector() {
         }
         pendingCandidatesRef.current = [];
 
-        const answer = await peerConnection.createAnswer();
+        const rawAnswer = await peerConnection.createAnswer();
+        const answer = {
+            type: rawAnswer.type,
+            sdp: mungeOpusSdp(rawAnswer.sdp, { maxAverageBitrate: 128000 }),
+        };
         await peerConnection.setLocalDescription(answer);
 
         if (
@@ -1309,7 +1314,11 @@ function VoIPDetector() {
                         if (sessionId !== callSessionRef.current) {
                             return;
                         }
-                        const offer = await peerConnection.createOffer();
+                        const rawOffer = await peerConnection.createOffer();
+                        const offer = {
+                            type: rawOffer.type,
+                            sdp: mungeOpusSdp(rawOffer.sdp, { maxAverageBitrate: 128000 }),
+                        };
                         await peerConnection.setLocalDescription(offer);
 
                         if (websocket.readyState === WebSocket.OPEN) {
@@ -1667,7 +1676,7 @@ function VoIPDetector() {
                 voipFinalizeTimerRef.current = setTimeout(() => {
                     voipFinalizeTimerRef.current = null;
                     finalizeVoipSession({ skipWait: true, preserveError });
-                }, 400);
+                }, 2000);
             }
             return;
         }
@@ -1741,6 +1750,7 @@ function VoIPDetector() {
         }
         const nextMuted = !remoteAudioRef.current.muted;
         remoteAudioRef.current.muted = nextMuted;
+        incomingMutedRef.current = nextMuted;
         setIsIncomingMuted(nextMuted);
         syncDiagnosticsSnapshot();
     };

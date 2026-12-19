@@ -10,6 +10,7 @@ import {
     formatMicrophoneError,
     getMicrophoneProcessingInfo,
 } from "../utils/microphone";
+import { float32ToFloatWavBlob } from "../utils/audioEncode";
 import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
     Mic,
@@ -35,7 +36,9 @@ function LiveDetector({ embedded = false } = {}) {
 
     const streamRef = useRef(null);
 
+    const mediaSourceRef = useRef(null);
     const pcmWorkletRef = useRef(null);
+    const silentGainRef = useRef(null);
 
     const audioContextRef = useRef(null);
     const analyserRef = useRef(null);
@@ -45,6 +48,10 @@ function LiveDetector({ embedded = false } = {}) {
 
     const sessionStartRef = useRef(null);
     const liveSessionIdRef = useRef(null);
+    const sessionGenRef = useRef(0);
+    const startingRef = useRef(false);
+    const hasScoredWindowRef = useRef(false);
+    const abortControllerRef = useRef(null);
     const windowCounterRef = useRef(0);
     const collectingCountRef = useRef(0);
     const lowConfidenceCountRef = useRef(0);
@@ -59,7 +66,7 @@ function LiveDetector({ embedded = false } = {}) {
     const recordingActiveRef = useRef(false);
 
     // --------------------------------------------------
-    // Analysis queue
+    // Analysis queue (bounded, session-scoped)
     // --------------------------------------------------
 
     const analysisQueueRef = useRef([]);
@@ -95,7 +102,22 @@ function LiveDetector({ embedded = false } = {}) {
     };
 
     const startRecording = async () => {
+        if (startingRef.current || recordingActiveRef.current) {
+            return;
+        }
+        startingRef.current = true;
+        const myGen = sessionGenRef.current + 1;
+        sessionGenRef.current = myGen;
+
         try {
+            // Clear any leftover queue / previous session before starting fresh
+            analysisQueueRef.current = [];
+            if (abortControllerRef.current) {
+                abortControllerRef.current.abort();
+                abortControllerRef.current = null;
+            }
+            flushServerLiveSession(false);
+
             setError(null);
             setErrorDetails(null);
             setMicProcessingNotice(null);
@@ -103,9 +125,12 @@ function LiveDetector({ embedded = false } = {}) {
             setLiveVerdict(null);
             setCollectingInfo(null);
             setDetectionHistory([]);
+            setVoiceStatus("standby");
 
             sessionStartRef.current = Date.now();
-            liveSessionIdRef.current = generateLiveSessionId();
+            const newSessionId = generateLiveSessionId();
+            liveSessionIdRef.current = newSessionId;
+            hasScoredWindowRef.current = false;
             windowCounterRef.current = 0;
             collectingCountRef.current = 0;
             lowConfidenceCountRef.current = 0;
@@ -121,21 +146,30 @@ function LiveDetector({ embedded = false } = {}) {
             }
 
             const stream = await requestMicrophoneStream();
+
+            // Guard against unmount or stop racing while getUserMedia prompt was open
+            if (myGen !== sessionGenRef.current) {
+                stream.getTracks().forEach((t) => t.stop());
+                return;
+            }
+
             const micInfo = getMicrophoneProcessingInfo(stream);
             if (micInfo.processingActive && micInfo.notice) {
                 setMicProcessingNotice(micInfo.notice);
             }
 
             const audioTrack = stream.getAudioTracks()[0];
+            const appliedSettings = audioTrack?.getSettings?.() || {};
 
-            console.log("SecureVoiceBank MIC SETTINGS:", audioTrack?.getSettings?.());
+            console.log("SecureVoiceBank MIC SETTINGS (applied):", appliedSettings);
             console.log("SecureVoiceBank MIC CAPABILITIES:", audioTrack?.getCapabilities?.());
 
             streamRef.current = stream;
             recordingActiveRef.current = true;
 
             // ------------------------------------------------
-            // Microphone activity analyser
+            // Single shared AudioContext + MediaStreamSource feeding BOTH
+            // activity analyser and lossless Float32 AudioWorklet capture
             // ------------------------------------------------
 
             const audioContext = new AudioContext();
@@ -143,29 +177,39 @@ function LiveDetector({ embedded = false } = {}) {
                 await audioContext.resume();
             }
 
+            if (myGen !== sessionGenRef.current) {
+                audioContext.close().catch(() => {});
+                stream.getTracks().forEach((t) => t.stop());
+                streamRef.current = null;
+                recordingActiveRef.current = false;
+                return;
+            }
+
             audioContextRef.current = audioContext;
 
-            const source =
-                audioContext.createMediaStreamSource(stream);
+            const source = audioContext.createMediaStreamSource(stream);
+            mediaSourceRef.current = source;
 
             const analyser = audioContext.createAnalyser();
-
             analyser.fftSize = 256;
             analyser.smoothingTimeConstant = 0.8;
-
             source.connect(analyser);
-
             analyserRef.current = analyser;
 
-            // Start raw PCM capture through AudioWorklet
-            await startPCMRecording(stream);
+            // Start raw continuous Float32 PCM capture through AudioWorklet
+            await startPCMRecording(source, myGen, newSessionId);
+
+            if (myGen !== sessionGenRef.current) {
+                return;
+            }
 
             updateAudioLevel();
 
             setIsRecording(true);
 
             console.log(
-                "Live microphone recording started."
+                "Live microphone recording started.",
+                { sampleRate: audioContext.sampleRate, settings: appliedSettings }
             );
         } catch (err) {
             console.error(
@@ -174,6 +218,18 @@ function LiveDetector({ embedded = false } = {}) {
             );
 
             recordingActiveRef.current = false;
+            if (pcmWorkletRef.current) {
+                try { pcmWorkletRef.current.disconnect(); } catch {}
+                pcmWorkletRef.current = null;
+            }
+            if (mediaSourceRef.current) {
+                try { mediaSourceRef.current.disconnect(); } catch {}
+                mediaSourceRef.current = null;
+            }
+            if (silentGainRef.current) {
+                try { silentGainRef.current.disconnect(); } catch {}
+                silentGainRef.current = null;
+            }
             if (streamRef.current) {
                 streamRef.current.getTracks().forEach((t) => t.stop());
                 streamRef.current = null;
@@ -187,188 +243,73 @@ function LiveDetector({ embedded = false } = {}) {
             const formatted = formatMicrophoneError(err);
             setError(formatted.message);
             setErrorDetails(formatted.technicalDetails);
+        } finally {
+            startingRef.current = false;
         }
     };
 
-
-    const float32ToWavBlob = (
-        samples,
-        sampleRate
-    ) => {
-        const buffer = new ArrayBuffer(
-            44 + samples.length * 2
-        );
-
-        const view = new DataView(buffer);
-
-        const writeString = (offset, string) => {
-            for (let i = 0; i < string.length; i++) {
-                view.setUint8(
-                    offset + i,
-                    string.charCodeAt(i)
-                );
-            }
-        };
-
-        writeString(0, "RIFF");
-
-        view.setUint32(
-            4,
-            36 + samples.length * 2,
-            true
-        );
-
-        writeString(8, "WAVE");
-        writeString(12, "fmt ");
-
-        view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true);
-        view.setUint16(22, 1, true);
-
-        view.setUint32(
-            24,
-            sampleRate,
-            true
-        );
-
-        view.setUint32(
-            28,
-            sampleRate * 2,
-            true
-        );
-
-        view.setUint16(32, 2, true);
-        view.setUint16(34, 16, true);
-
-        writeString(36, "data");
-
-        view.setUint32(
-            40,
-            samples.length * 2,
-            true
-        );
-
-        let offset = 44;
-
-        for (let i = 0; i < samples.length; i++) {
-            const sample = Math.max(
-                -1,
-                Math.min(1, samples[i])
-            );
-
-            const value =
-                sample < 0
-                    ? sample * 0x8000
-                    : sample * 0x7fff;
-
-            view.setInt16(
-                offset,
-                value,
-                true
-            );
-
-            offset += 2;
-        }
-
-        return new Blob(
-            [view],
-            { type: "audio/wav" }
-        );
-    };
-
-    const startPCMRecording = async (stream) => {
-        const audioContext =
-            audioContextRef.current;
+    const startPCMRecording = async (source, sessionGen, sessionId) => {
+        const audioContext = audioContextRef.current;
 
         if (!audioContext) {
-            throw new Error(
-                "AudioContext is not available."
-            );
+            throw new Error("AudioContext is not available.");
         }
 
-        await audioContext.audioWorklet.addModule(
-            pcmWorkletUrl
+        await audioContext.audioWorklet.addModule(pcmWorkletUrl);
+
+        if (sessionGen !== sessionGenRef.current) {
+            return;
+        }
+
+        const worklet = new AudioWorkletNode(
+            audioContext,
+            "pcm-recorder-processor"
         );
 
-        const source =
-            audioContext.createMediaStreamSource(
-                stream
-            );
-
-        const worklet =
-            new AudioWorkletNode(
-                audioContext,
-                "pcm-recorder-processor"
-            );
-
-        const silentGain =
-            audioContext.createGain();
-
+        const silentGain = audioContext.createGain();
         silentGain.gain.value = 0;
 
         source.connect(worklet);
         worklet.connect(silentGain);
-        silentGain.connect(
-            audioContext.destination
-        );
+        silentGain.connect(audioContext.destination);
 
         pcmWorkletRef.current = worklet;
+        silentGainRef.current = silentGain;
 
         worklet.port.onmessage = (event) => {
             if (
+                sessionGen !== sessionGenRef.current ||
+                !recordingActiveRef.current ||
                 !event.data ||
                 event.data.type !== "audio"
             ) {
                 return;
             }
 
-            const samples =
-                new Float32Array(
-                    event.data.samples
-                );
+            const samples = new Float32Array(event.data.samples);
+            const sampleRate = event.data.sampleRate;
+            const seq = typeof event.data.seq === "number" ? event.data.seq : windowCounterRef.current;
 
-            const sampleRate =
-                event.data.sampleRate;
+            // Lossless IEEE 32-bit float WAV preserves exact Float32 PCM samples
+            const wavBlob = float32ToFloatWavBlob(samples, sampleRate);
 
-            console.log(
-                "PCM WINDOW RECEIVED:",
-                {
-                    samples: samples.length,
-                    sampleRate,
-                    duration:
-                        samples.length /
-                        sampleRate,
-                }
-            );
+            // Bound queue to 3 chunks so latency never grows unbounded;
+            // backend detects any dropped seq cleanly and breaks splice continuity.
+            if (analysisQueueRef.current.length >= 3) {
+                analysisQueueRef.current.shift();
+            }
 
-            const wavBlob =
-                float32ToWavBlob(
-                    samples,
-                    sampleRate
-                );
-
-            console.log(
-                "PCM WAV CREATED:",
-                Math.round(
-                    wavBlob.size / 1024
-                ),
-                "KB"
-            );
+            const nowOffset = (Date.now() - sessionStartRef.current) / 1000;
+            const chunkDur = samples.length / sampleRate;
 
             analysisQueueRef.current.push({
                 blob: wavBlob,
-                windowNumber:
-                    windowCounterRef.current++,
-                windowStart:
-                    (Date.now() -
-                        sessionStartRef.current) /
-                    1000,
-                windowEnd:
-                    (Date.now() -
-                        sessionStartRef.current) /
-                    1000 +
-                    samples.length /
-                    sampleRate,
+                seq,
+                sessionGen,
+                sessionId,
+                windowNumber: windowCounterRef.current++,
+                windowStart: Math.max(0, nowOffset - chunkDur),
+                windowEnd: nowOffset,
             });
 
             processAnalysisQueue();
@@ -419,17 +360,28 @@ function LiveDetector({ embedded = false } = {}) {
 
         const {
             blob: audioBlob,
+            seq,
+            sessionGen,
+            sessionId,
             windowNumber,
             windowStart,
             windowEnd,
         } = audioWindow;
 
+        if (sessionGen !== sessionGenRef.current) {
+            return;
+        }
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
         try {
             setIsAnalyzing(true);
             setError(null);
 
-            // Hide the previous result only if we don't yet have a scored verdict
-            if (!detectionResult) {
+            // Use ref (not stale React state closure) to avoid flickering "analyzing"
+            // once a scored verdict is already displayed.
+            if (!hasScoredWindowRef.current) {
                 setVoiceStatus("analyzing");
             }
 
@@ -446,13 +398,12 @@ function LiveDetector({ embedded = false } = {}) {
                 `live_audio.${fileExtension}`
             );
             formData.append("source", "live");
-            if (liveSessionIdRef.current) {
-                formData.append("session_id", liveSessionIdRef.current);
+            if (sessionId) {
+                formData.append("session_id", sessionId);
             }
-
-            console.log(
-                "Sending complete audio window to SecureVoiceBank backend..."
-            );
+            if (typeof seq === "number") {
+                formData.append("seq", String(seq));
+            }
 
             const response =
                 await fetch(
@@ -460,8 +411,13 @@ function LiveDetector({ embedded = false } = {}) {
                     {
                         method: "POST",
                         body: formData,
+                        signal: controller.signal,
                     }
                 );
+
+            if (sessionGen !== sessionGenRef.current) {
+                return;
+            }
 
             if (!response.ok) {
                 let message =
@@ -485,10 +441,9 @@ function LiveDetector({ embedded = false } = {}) {
             const data =
                 await response.json();
 
-            console.log(
-                "LIVE DETECTION RESULT:",
-                data
-            );
+            if (sessionGen !== sessionGenRef.current) {
+                return;
+            }
 
             if (data.session_summary) {
                 latestSummaryRef.current = data.session_summary;
@@ -501,7 +456,9 @@ function LiveDetector({ embedded = false } = {}) {
                     required: Number(data.speech_seconds_required || 4.04),
                     provisional: null,
                 });
-                setVoiceStatus("collecting");
+                if (!hasScoredWindowRef.current) {
+                    setVoiceStatus("collecting");
+                }
             } else if (
                 data.success &&
                 data.speech_detected &&
@@ -515,7 +472,7 @@ function LiveDetector({ embedded = false } = {}) {
                     setDetectionHistory((previous) => [
                         ...previous,
                         {
-                            window: windowNumber + 1,
+                            window: previous.length + 1,
                             start: windowStart,
                             end: windowEnd,
                             status: "LOW_CONFIDENCE",
@@ -523,78 +480,80 @@ function LiveDetector({ embedded = false } = {}) {
                         },
                     ]);
                 } else {
-                    // Speech exists -> show the smoothed/banded AI/Genuine/Uncertain result
+                    hasScoredWindowRef.current = true;
                     setDetectionResult(data.detection);
                     setLiveVerdict(lv);
                     setVoiceStatus("speech");
 
-                    const windowStatus = lv?.window_verdict || data.detection.verdict;
-                    const result = {
-                        window: windowNumber + 1,
-                        start: windowStart,
-                        end: windowEnd,
-                        status: windowStatus,
-                        rawVerdict: data.detection.verdict,
-                        aiProbability:
-                            Number(
-                                data.detection.ai_probability
-                            ) || 0,
-                        peakAiProbability:
-                            Number(
-                                data.detection.maximum_ai_probability
-                            ) || 0,
-                    };
+                    const batchWindows =
+                        Array.isArray(data.detection.window_results) &&
+                        data.detection.window_results.length > 0
+                            ? data.detection.window_results
+                            : [
+                                {
+                                    window: windowNumber + 1,
+                                    start: windowStart,
+                                    end: windowEnd,
+                                    verdict: lv?.window_verdict || data.detection.verdict,
+                                    ai_probability: Number(data.detection.ai_probability) || 0,
+                                    smoothed_ai_probability: Number(data.detection.ai_probability) || 0,
+                                },
+                            ];
 
-                    sessionResultsRef.current.push({
-                        ...result,
-                        confidence:
-                            Number(
-                                data.detection.confidence
-                            ) || 0,
-                        aiProbabilityAverage:
-                            Number(
-                                data.detection.ai_probability
-                            ) || 0,
-                        genuineProbability:
-                            Number(
-                                data.detection.genuine_probability
-                            ) || 0,
-                        model:
-                            data.detection.model ||
-                            "DF-Arena 1B",
+                    const newItems = batchWindows.map((w) => {
+                        const wAi = Number(w.ai_probability ?? data.detection.ai_probability) || 0;
+                        const wSmoothed = Number(w.smoothed_ai_probability ?? data.detection.ai_probability) || wAi;
+                        const item = {
+                            window: Number(w.window) || windowNumber + 1,
+                            start: Number(w.start ?? windowStart) || 0,
+                            end: Number(w.end ?? windowEnd) || 0,
+                            status: w.verdict || lv?.window_verdict || data.detection.verdict,
+                            rawVerdict: data.detection.verdict,
+                            aiProbability: wAi,
+                            peakAiProbability: Number(data.detection.maximum_ai_probability) || wAi,
+                        };
+                        sessionResultsRef.current.push({
+                            ...item,
+                            confidence: Number(data.detection.confidence) || 0,
+                            aiProbabilityAverage: wSmoothed,
+                            genuineProbability: Number((100 - wSmoothed).toFixed(2)),
+                            model: data.detection.model || "DF-Arena 1B",
+                        });
+                        return item;
                     });
 
                     setDetectionHistory((previous) => [
                         ...previous,
-                        result,
+                        ...newItems,
                     ]);
                 }
             } else if (
                 data.success &&
-                !data.speech_detected
+                !data.speech_detected &&
+                data.state !== "duplicate"
             ) {
-                // Silence -> remove any previous AI/Genuine score
                 setCollectingInfo(null);
-                setDetectionResult(null);
-                setLiveVerdict(null);
-                setVoiceStatus("silence");
+                if (!hasScoredWindowRef.current) {
+                    setDetectionResult(null);
+                    setLiveVerdict(null);
+                    setVoiceStatus("silence");
+                }
 
                 setDetectionHistory((previous) => [
                     ...previous,
                     {
-                        window: windowNumber + 1,
+                        window: previous.length + 1,
                         start: windowStart,
                         end: windowEnd,
                         status: "SILENCE",
                         aiProbability: null,
                     },
                 ]);
-
-                console.log(
-                    "No speech detected in this window."
-                );
             }
         } catch (err) {
+            if (err?.name === "AbortError" || sessionGen !== sessionGenRef.current) {
+                return;
+            }
             console.error(
                 "Live backend error:",
                 err
@@ -602,7 +561,12 @@ function LiveDetector({ embedded = false } = {}) {
 
             setError(err.message);
         } finally {
-            setIsAnalyzing(false);
+            if (abortControllerRef.current === controller) {
+                abortControllerRef.current = null;
+            }
+            if (sessionGen === sessionGenRef.current) {
+                setIsAnalyzing(false);
+            }
         }
     };
 
@@ -899,14 +863,21 @@ function LiveDetector({ embedded = false } = {}) {
         }
 
 
-        // Stop PCM AudioWorklet
+        // Stop PCM AudioWorklet and shared audio graph nodes
         if (pcmWorkletRef.current) {
-            pcmWorkletRef.current.port.postMessage(
-                "reset"
-            );
-
-            pcmWorkletRef.current.disconnect();
+            try {
+                pcmWorkletRef.current.port.postMessage("reset");
+                pcmWorkletRef.current.disconnect();
+            } catch {}
             pcmWorkletRef.current = null;
+        }
+        if (mediaSourceRef.current) {
+            try { mediaSourceRef.current.disconnect(); } catch {}
+            mediaSourceRef.current = null;
+        }
+        if (silentGainRef.current) {
+            try { silentGainRef.current.disconnect(); } catch {}
+            silentGainRef.current = null;
         }
 
         // Stop microphone tracks
@@ -920,7 +891,7 @@ function LiveDetector({ embedded = false } = {}) {
 
         // Close audio analyser
         if (audioContextRef.current) {
-            audioContextRef.current.close();
+            audioContextRef.current.close().catch(() => {});
             audioContextRef.current = null;
         }
 
@@ -968,6 +939,12 @@ function LiveDetector({ embedded = false } = {}) {
         window.addEventListener("beforeunload", handleBeforeUnload);
         return () => {
             window.removeEventListener("beforeunload", handleBeforeUnload);
+            sessionGenRef.current += 1;
+            analysisQueueRef.current = [];
+            if (abortControllerRef.current) {
+                abortControllerRef.current.abort();
+                abortControllerRef.current = null;
+            }
             flushServerLiveSession(true);
 
             if (sessionFinalizeTimerRef.current) {
@@ -979,22 +956,41 @@ function LiveDetector({ embedded = false } = {}) {
             recordingActiveRef.current =
                 false;
 
+            if (pcmWorkletRef.current) {
+                try {
+                    pcmWorkletRef.current.port.postMessage("reset");
+                    pcmWorkletRef.current.disconnect();
+                } catch {}
+                pcmWorkletRef.current = null;
+            }
+            if (mediaSourceRef.current) {
+                try { mediaSourceRef.current.disconnect(); } catch {}
+                mediaSourceRef.current = null;
+            }
+            if (silentGainRef.current) {
+                try { silentGainRef.current.disconnect(); } catch {}
+                silentGainRef.current = null;
+            }
+
             if (streamRef.current) {
                 streamRef.current
                     .getTracks()
                     .forEach((track) =>
                         track.stop()
                     );
+                streamRef.current = null;
             }
 
             if (audioContextRef.current) {
-                audioContextRef.current.close();
+                audioContextRef.current.close().catch(() => {});
+                audioContextRef.current = null;
             }
 
             if (animationRef.current) {
                 cancelAnimationFrame(
                     animationRef.current
                 );
+                animationRef.current = null;
             }
         };
     }, []);

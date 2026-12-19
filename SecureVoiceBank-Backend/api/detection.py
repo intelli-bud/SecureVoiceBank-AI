@@ -29,7 +29,7 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             input_path,
             input_suffix,
             remove_dc=True,
-            normalize_level=True,
+            normalize_level=False,
         )
     except Exception as decode_error:
         log_diagnostic(
@@ -53,9 +53,17 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             detail="Audio file is empty.",
         )
 
-    # Detect speech regions using pause-preserving Silero VAD
+    # Run pause-preserving Silero VAD on a level-normalized copy so quiet recordings
+    # still trigger VAD accurately, while keeping the raw acoustic waveform un-boosted
+    # for DF-Arena 1B (avoiding quantization/noise-floor amplification).
+    vad_audio = condition_waveform(
+        audio,
+        remove_dc=True,
+        normalize_level=True,
+        normalize_mode="deadband",
+    )
     speech_segments = detect_speech(
-        torch.from_numpy(audio),
+        torch.from_numpy(vad_audio),
         sampling_rate=sample_rate,
         min_speech_duration_ms=250,
         min_silence_duration_ms=350,
@@ -79,12 +87,14 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             "message": "No speech detected.",
         }
 
+    # detect_speech already applied speech_pad_ms=120; use pad_ms=0.0 here so
+    # speech boundaries are not double-padded, preserving natural pauses <= 800 ms.
     speech_audio, vad_meta = extract_natural_speech(
         audio,
         speech_segments,
         sample_rate=sample_rate,
-        pad_ms=120.0,
-        max_preserved_pause_ms=450.0,
+        pad_ms=0.0,
+        max_preserved_pause_ms=800.0,
     )
 
     if len(speech_audio) == 0:
@@ -108,7 +118,7 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             "message": "Speech segment too short for reliable analysis.",
         }
 
-    speech_audio = condition_waveform(speech_audio, remove_dc=True, normalize_level=True, normalize_mode="deadband")
+    speech_audio = condition_waveform(speech_audio, remove_dc=True, normalize_level=False)
     quality = analyze_audio_quality(speech_audio, sample_rate)
     quality["speech_ratio"] = vad_meta["speech_ratio"]
 
@@ -126,7 +136,12 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
     )
 
     # Run DF-Arena on natural speech audio in upload mode
-    detection = detector.detect(speech_audio, source_mode="upload", audio_quality=quality)
+    detection = detector.detect(
+        speech_audio,
+        source_mode="upload",
+        audio_quality=quality,
+        debug_tag=filename,
+    )
     speech_duration = len(speech_audio) / float(sample_rate)
 
     return {

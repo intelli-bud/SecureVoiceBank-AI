@@ -29,9 +29,14 @@ def resample_pcm(
     if input_sample_rate == output_sample_rate:
         return audio_bytes
 
+    # Ensure even byte length and explicit little-endian 16-bit signed PCM decoding
+    usable_len = len(audio_bytes) - (len(audio_bytes) % 2)
+    if usable_len <= 0:
+        return b""
+
     samples = np.frombuffer(
-        audio_bytes,
-        dtype=np.int16,
+        audio_bytes[:usable_len],
+        dtype=np.dtype("<i2"),
     )
 
     if samples.size == 0:

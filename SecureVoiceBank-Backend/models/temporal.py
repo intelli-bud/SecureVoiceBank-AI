@@ -83,7 +83,7 @@ def get_mode_config(source_mode: str = "voip") -> DetectionModeConfig:
         return DetectionModeConfig(
             mode="voip",
             window_samples=64600,
-            hop_samples=32300,
+            hop_samples=_env_int("SVB_VOIP_HOP_SAMPLES", 24000, 16000, 32300),
             min_speech_ratio=_env_float("SVB_VOIP_MIN_SPEECH_RATIO", 0.45, 0.15, 0.90),
             smoothing_n=_env_int("SVB_VOIP_SMOOTHING_N", 5, 5, 15),
             ema_alpha=_env_float("SVB_VOIP_EMA_ALPHA", 0.35, 0.10, 0.80),
@@ -104,7 +104,7 @@ def get_mode_config(source_mode: str = "voip") -> DetectionModeConfig:
         return DetectionModeConfig(
             mode="live",
             window_samples=64600,
-            hop_samples=32300,
+            hop_samples=_env_int("SVB_LIVE_HOP_SAMPLES", 24000, 16000, 32300),
             min_speech_ratio=_env_float("SVB_MIN_SPEECH_FRACTION", 0.35, 0.15, 0.90),
             smoothing_n=_env_int("SVB_VERDICT_SMOOTHING_N", 5, 1, 15),
             ema_alpha=_env_float("SVB_LIVE_EMA_ALPHA", 0.40, 0.10, 0.85),
@@ -113,7 +113,7 @@ def get_mode_config(source_mode: str = "voip") -> DetectionModeConfig:
             genuine_max_threshold=gen_max,
             min_consecutive_ai=_env_int("SVB_LIVE_MIN_CONSECUTIVE_AI", 2, 1, 8),
             ai_majority_ratio=_env_float("SVB_LIVE_AI_MAJORITY_RATIO", 0.50, 0.40, 1.0),
-            temperature=_env_float("SVB_LIVE_TEMPERATURE", 1.15, 0.50, 4.0),
+            temperature=_env_float("SVB_LIVE_TEMPERATURE", 1.0, 0.50, 4.0),
             min_snr_db=_env_float("SVB_LIVE_MIN_SNR_DB", 5.0, 0.0, 20.0),
             allow_single_window_ai=False,
         )
@@ -322,15 +322,18 @@ class TemporalVoiceAggregator:
 
         # Track whether a sustained multi-window AI block occurred at any point
         # (enables detecting AI speech mixed into an otherwise genuine human call,
-        # while still strictly forbidding 1-2 abnormal windows from triggering AI).
+        # while still strictly forbidding 1-2 abnormal or borderline windows from triggering AI).
         recent_recs = self.windows[-n:]
         trailing_consec = self._trailing_consecutive_ai()
         recent_ai_count = sum(1 for w in recent_recs if w.window_verdict == "AI")
         recent_ai_ratio = recent_ai_count / float(len(recent_recs))
+        # In upload mode, overlapping 50% windows share 2s of audio; require a clearly
+        # high-confidence AI block (>= 78%) before overriding a genuine overall recording median.
+        block_ai_floor = max(self.cfg.ai_threshold, 78.0) if self.cfg.mode == "upload" else self.cfg.ai_threshold
         if (
             trailing_consec >= self.cfg.min_consecutive_ai
             and recent_ai_ratio >= self.cfg.ai_majority_ratio
-            and smoothed_pct >= self.cfg.ai_threshold
+            and smoothed_pct >= block_ai_floor
         ):
             self._sustained_ai_block_detected = True
             self._sustained_ai_block_smoothed_pct = max(

@@ -8,12 +8,19 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
         this.streamBuffer = [];
         this.streamSampleCount = 0;
 
+        this.chunkSeq = 0;
+        this.streamSeq = 0;
+        this.totalSamplesEmitted = 0;
+
         this.port.onmessage = (event) => {
             if (event.data === "reset") {
                 this.windowBuffer = [];
                 this.windowSampleCount = 0;
                 this.streamBuffer = [];
                 this.streamSampleCount = 0;
+                this.chunkSeq = 0;
+                this.streamSeq = 0;
+                this.totalSamplesEmitted = 0;
             }
         };
     }
@@ -25,24 +32,10 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
         if (numChannels === 1) {
             return new Float32Array(first);
         }
-        if (numChannels === 2 && inputChannels[1]) {
-            const c0 = inputChannels[0];
-            const c1 = inputChannels[1];
-            let dot = 0;
-            let e0 = 0;
-            let e1 = 0;
-            for (let i = 0; i < len; i++) {
-                dot += c0[i] * c1[i];
-                e0 += c0[i] * c0[i];
-                e1 += c1[i] * c1[i];
-            }
-            const sign = e0 > 1e-10 && e1 > 1e-10 && dot / Math.sqrt(e0 * e1) < -0.5 ? -1.0 : 1.0;
-            const mono = new Float32Array(len);
-            for (let i = 0; i < len; i++) {
-                mono[i] = 0.5 * (c0[i] + sign * c1[i]);
-            }
-            return mono;
-        }
+        // Phase-coherent equal-weight mono average.
+        // NEVER flip channel polarity per 128-sample render quantum: dual-mic
+        // arrays and stereo streams have natural ~0.5-2 ms inter-channel delay,
+        // and per-block sign inversions inject severe step clicks every 2.7 ms.
         const mono = new Float32Array(len);
         const inv = 1.0 / numChannels;
         for (let ch = 0; ch < numChannels; ch++) {
@@ -86,7 +79,7 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
             return true;
         }
 
-        // Proper multi-channel mono downmix (preserves stereo WebRTC/mic tracks)
+        const numChannels = input.length;
         const mono = this._mixToMono(input);
         const copyForWindow = new Float32Array(mono);
         const copyForStream = mono;
@@ -104,8 +97,10 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
             this.port.postMessage(
                 {
                     type: "stream",
+                    seq: this.streamSeq++,
                     samples: streamChunk,
                     sampleRate,
+                    numChannels,
                     rms,
                 },
                 [streamChunk.buffer]
@@ -116,8 +111,8 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
             this.streamSampleCount = remaining.length;
         }
 
-        // 2. 2-second PCM chunks feeding the backend rolling buffer for
-        //    overlapping 4.04s (50%-overlap / 2.02s hop) DF-Arena 1B windows.
+        // 2. Continuous 2-second raw Float32 PCM chunks with monotonic sequence
+        //    numbers feeding the backend native-rate rolling ring buffer.
         this.windowBuffer.push(copyForWindow);
         this.windowSampleCount += copyForWindow.length;
 
@@ -127,12 +122,18 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
             const combined = this._combine(this.windowBuffer, this.windowSampleCount);
             const chunkSamples = combined.slice(0, targetSamples);
             const rms = this._computeRms(chunkSamples);
+            const seq = this.chunkSeq++;
+            const startSample = this.totalSamplesEmitted;
+            this.totalSamplesEmitted += chunkSamples.length;
 
             this.port.postMessage(
                 {
                     type: "audio",
+                    seq,
+                    startSample,
                     samples: chunkSamples,
                     sampleRate,
+                    numChannels,
                     rms,
                 },
                 [chunkSamples.buffer]

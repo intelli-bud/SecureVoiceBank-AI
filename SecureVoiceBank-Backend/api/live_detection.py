@@ -29,9 +29,13 @@ from utils.audio_utils import (
     analyze_audio_quality,
     condition_waveform,
     decode_and_prepare_audio_with_metadata,
+    decode_native_audio_bytes_with_metadata,
+    decode_native_audio_with_metadata,
     estimate_noise_floor_rms,
     extract_natural_speech,
+    resample_to_16k,
 )
+from utils.debug_audio import dump_debug_audio_window
 from utils.logging_utils import log_diagnostic
 
 
@@ -85,14 +89,17 @@ def _resolve_source_mode(source: Optional[str], session_id: Optional[str]) -> st
 
 def get_verdict_config(source_mode: str = "voip") -> dict[str, Any]:
     mode_cfg = get_mode_config(source_mode)
-    level_norm = _env_str("SVB_LIVE_LEVEL_NORM", "deadband")
+    # Default 'off' (DC removal + clip guard only) avoids amplifying mic noise floor
+    # and PCM quantization noise before DF-Arena 1B, while Silero VAD runs on a
+    # separate level-normalized copy so quiet mics still trigger speech detection.
+    level_norm = _env_str("SVB_LIVE_LEVEL_NORM", "off")
     if level_norm not in ("off", "deadband", "rms", "peak"):
-        level_norm = "deadband"
+        level_norm = "off"
     return {
         "mode": get_live_window_mode(),
         "source_mode": mode_cfg.mode,
         "mode_cfg": mode_cfg,
-        "buffer_seconds": _env_float("SVB_LIVE_BUFFER_SECONDS", 20.0, 8.0, 30.0),
+        "buffer_seconds": _env_float("SVB_LIVE_BUFFER_SECONDS", 24.0, 8.0, 36.0),
         "smoothing_n": mode_cfg.smoothing_n,
         "uncertain_low": mode_cfg.genuine_max_threshold,
         "uncertain_high": mode_cfg.ai_threshold,
@@ -100,7 +107,7 @@ def get_verdict_config(source_mode: str = "voip") -> dict[str, Any]:
         "vad_threshold": _env_float("SVB_LIVE_VAD_THRESHOLD", 0.5, 0.1, 0.95),
         "vad_min_silence_ms": int(_env_float("SVB_VAD_MIN_SILENCE_MS", 350.0, 100.0, 1000.0)),
         "vad_speech_pad_ms": int(_env_float("SVB_VAD_SPEECH_PAD_MS", 120.0, 30.0, 300.0)),
-        "max_preserved_pause_ms": _env_float("SVB_MAX_PRESERVED_PAUSE_MS", 450.0, 100.0, 1000.0),
+        "max_preserved_pause_ms": _env_float("SVB_MAX_PRESERVED_PAUSE_MS", 800.0, 100.0, 1500.0),
         "snr_gate_db": _env_float("SVB_LIVE_SNR_GATE_DB", 0.0, 0.0, 30.0),
         "level_norm": level_norm,
         "target_dbfs": _env_float("SVB_LIVE_TARGET_DBFS", -20.0, -35.0, -6.0),
@@ -140,8 +147,9 @@ def _filter_segments_by_snr(
 def _apply_window_conditioning(audio: np.ndarray, mode: str, target_dbfs: float) -> np.ndarray:
     """
     Condition a full speech window without double-normalizing normal-level speech.
-    Default 'deadband' mode removes DC offset, prevents clipping, leaves normal
-    speech (-30..-8 dBFS) untouched, and gently lifts whisper-quiet (< -30 dBFS) speech.
+    Default 'off' mode removes DC offset and guards clipping without lifting noise
+    floors (Silero VAD runs on its own level-normalized copy). Optional 'deadband'
+    mode leaves normal speech (-30..-8 dBFS) untouched and lifts whisper-quiet speech.
     """
     if len(audio) == 0:
         return audio
@@ -213,16 +221,33 @@ class LiveSessionState:
     source_mode: str
     aggregator: TemporalVoiceAggregator
     lock: threading.Lock = field(default_factory=threading.Lock)
-    raw_ring: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
-    raw_start_index: int = 0
-    consumed_raw_index: int = 0
-    last_appended_g_end: int = -1
-    speech_queue: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
-    speech_mask_queue: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.bool_))
+    # Continuous native-rate PCM ring buffer (eliminates per-chunk resampling & DC steps)
+    native_sr: int = 0
+    native_ring: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+    native_start_index: int = 0
+    # Monotonic 16 kHz sample cursor up to which speech has been committed or hopped past
+    committed_16k_index: int = 0
+    # Pause-terminated speech bursts waiting to combine across long (>800 ms) dead-air pauses
+    carry_audio: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
+    carry_mask: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.bool_))
+    carry_last_g_end: int = -1
+    # Sequence continuity diagnostics
+    last_seq: Optional[int] = None
+    dropped_chunks: int = 0
+    duplicate_chunks: int = 0
+    # Timing & counters
     total_speech_samples_emitted: int = 0
     silent_chunks_since_speech: int = 0
     windows_dumped: int = 0
     last_seen: float = field(default_factory=time.monotonic)
+
+    def reset_audio_buffers(self) -> None:
+        self.native_ring = np.empty(0, dtype=np.float32)
+        self.native_start_index = 0
+        self.committed_16k_index = 0
+        self.carry_audio = np.empty(0, dtype=np.float32)
+        self.carry_mask = np.empty(0, dtype=np.bool_)
+        self.carry_last_g_end = -1
 
 
 _sessions_lock = threading.Lock()
@@ -340,6 +365,7 @@ def _build_unified_response_payload(
     cfg: dict[str, Any],
     sample_rate: int,
     window_mode_label: str,
+    remaining_speech_samples: int = 0,
 ) -> dict[str, Any]:
     """
     Build the live response where `detection`, `live_verdict`, and `session_summary`
@@ -393,7 +419,7 @@ def _build_unified_response_payload(
         "low_confidence": False,
     }
 
-    collected_remaining_s = round(len(session.speech_queue) / float(sample_rate), 2)
+    collected_remaining_s = round(max(0, remaining_speech_samples) / float(sample_rate), 2)
     required_seconds = round(WINDOW_SAMPLES / float(sample_rate), 2)
 
     return {
@@ -411,6 +437,8 @@ def _build_unified_response_payload(
         "window_speech_fraction": latest_win["speech_ratio"],
         "snr_rejected_segments": snr_rejected_segments,
         "rejected_windows": live_summary["rejected_windows"],
+        "dropped_chunks": session.dropped_chunks,
+        "duplicate_chunks": session.duplicate_chunks,
         "level_norm": cfg["level_norm"],
         "low_confidence": False,
         "detection": detection_payload,
@@ -509,6 +537,23 @@ def _process_legacy_live(
         end_s=WINDOW_SAMPLES / float(sample_rate),
     )
 
+    dump_debug_audio_window(
+        flow=session.source_mode,
+        window_audio=win_audio,
+        sample_rate=sample_rate,
+        window_index=rec.window_index,
+        infer_result=infer,
+        vad_speech_ratio=rec.speech_ratio,
+        session_id=session.session_id,
+        extra={
+            "window_mode": "legacy",
+            "window_verdict": rec.window_verdict,
+            "smoothed_ai_pct": rec.smoothed_ai_pct,
+            "estimated_snr_db": rec.estimated_snr_db,
+            "quality_flags": quality.get("quality_flags", []),
+        },
+    )
+
     scored = [
         {
             "window": rec.window_index,
@@ -538,39 +583,127 @@ def _process_legacy_live(
 
 
 def _process_accumulate_live(
-    audio: np.ndarray,
-    sample_rate: int,
+    native_audio: np.ndarray,
+    native_sr: int,
     session: LiveSessionState,
     cfg: dict[str, Any],
     audio_meta: dict[str, Any],
+    seq: Optional[int] = None,
 ) -> dict[str, Any]:
+    """
+    Continuous, un-spliced streaming windowing pipeline:
+      1. Enforce monotonic chunk sequence continuity (ignore duplicates/out-of-order;
+         reset acoustic continuity cleanly across dropped chunks rather than splicing).
+      2. Buffer raw PCM at NATIVE sample rate (no per-chunk resampling or DC steps).
+      3. Resample the continuous rolling ring in one pass to 16 kHz (Kaiser-sinc).
+      4. Run Silero VAD on a level-normalized copy (quiet mics remain detectable).
+      5. Never lock or splice at 2-second chunk boundaries: only commit a speech
+         region into carry_audio once an actual >max_preserved_pause_ms gap follows it.
+      6. Emit full 64,600-sample (4.04 s) natural windows every hop_samples (~1.5 s)
+         with ZERO zero-padding and DC-only window conditioning.
+    """
     mode_cfg: DetectionModeConfig = cfg["mode_cfg"]
-    max_raw_samples = int(round(cfg["buffer_seconds"] * sample_rate))
+    sample_rate = SAMPLE_RATE
     required_seconds = round(WINDOW_SAMPLES / float(sample_rate), 2)
     max_pause_samples = int(round(cfg["max_preserved_pause_ms"] * sample_rate / 1000.0))
+    crossfade_samples = 320  # 20 ms at 16 kHz (used ONLY across true >800 ms pauses)
 
     with session.lock:
         session.last_seen = time.monotonic()
 
-        chunk_len = len(audio)
-        chunk_g_start = session.raw_start_index + len(session.raw_ring)
-        chunk_g_end = chunk_g_start + chunk_len
+        # 0. Sequence continuity & sample-rate stability guard
+        if seq is not None:
+            if session.last_seq is not None:
+                if seq <= session.last_seq:
+                    session.duplicate_chunks += 1
+                    log_diagnostic(
+                        "live_chunk_duplicate_ignored",
+                        session_id=session.session_id,
+                        source_mode=session.source_mode,
+                        seq=seq,
+                        last_seq=session.last_seq,
+                    )
+                    return {
+                        "success": True,
+                        "state": "duplicate",
+                        "mode": "accumulate",
+                        "source_mode": session.source_mode,
+                        "speech_detected": False,
+                        "collecting": False,
+                        "provisional": None,
+                        "dropped_chunks": session.dropped_chunks,
+                        "duplicate_chunks": session.duplicate_chunks,
+                        "message": "Duplicate or out-of-order audio chunk ignored.",
+                        "session_summary": session.aggregator.evaluate(for_final_report=True)
+                        if session.aggregator.windows
+                        else None,
+                    }
+                if seq > session.last_seq + 1:
+                    gap = seq - session.last_seq - 1
+                    session.dropped_chunks += gap
+                    log_diagnostic(
+                        "live_chunk_gap_reset",
+                        level=logging.WARNING,
+                        session_id=session.session_id,
+                        source_mode=session.source_mode,
+                        expected_seq=session.last_seq + 1,
+                        received_seq=seq,
+                        dropped_chunks=gap,
+                    )
+                    # Break acoustic continuity cleanly so audio across the dropped gap
+                    # is never spliced as if contiguous.
+                    session.reset_audio_buffers()
+            session.last_seq = seq
 
-        if len(session.raw_ring) == 0:
-            session.raw_ring = audio.astype(np.float32, copy=True)
+        if session.native_sr != 0 and session.native_sr != native_sr:
+            session.reset_audio_buffers()
+        session.native_sr = int(native_sr)
+
+        max_native_samples = int(round(cfg["buffer_seconds"] * session.native_sr))
+        ratio_to_16k = float(sample_rate) / float(session.native_sr)
+        chunk_native_len = len(native_audio)
+        chunk_16k_len = max(1, int(round(chunk_native_len * ratio_to_16k)))
+
+        # Append raw native PCM (no per-chunk DC subtraction, no per-chunk resample!)
+        if len(session.native_ring) == 0:
+            session.native_ring = native_audio.astype(np.float32, copy=True)
         else:
-            session.raw_ring = np.concatenate([session.raw_ring, audio.astype(np.float32, copy=False)])
+            session.native_ring = np.concatenate(
+                [session.native_ring, native_audio.astype(np.float32, copy=False)]
+            )
 
-        if len(session.raw_ring) > max_raw_samples:
-            drop = len(session.raw_ring) - max_raw_samples
-            session.raw_ring = session.raw_ring[drop:]
-            session.raw_start_index += drop
-            if session.consumed_raw_index < session.raw_start_index:
-                session.consumed_raw_index = session.raw_start_index
+        if len(session.native_ring) > max_native_samples:
+            drop_native = len(session.native_ring) - max_native_samples
+            # Round drop_native to an exact integer-ratio step so native_start_index * (16000 / native_sr)
+            # never accumulates sub-sample phase drift across long calls (e.g. 44.1 kHz -> step 441).
+            step_native = session.native_sr // math.gcd(session.native_sr, sample_rate)
+            if step_native > 1:
+                drop_native = ((drop_native + step_native - 1) // step_native) * step_native
+            drop_native = min(drop_native, len(session.native_ring))
+            session.native_ring = session.native_ring[drop_native:]
+            session.native_start_index += drop_native
 
-        # 1. Run Silero VAD over the rolling buffer with natural pause & breath padding
+        ring_start_16k = int(round(session.native_start_index * ratio_to_16k))
+        ring_16k, _ = resample_to_16k(session.native_ring, session.native_sr)
+        ring_len = len(ring_16k)
+        ring_end_16k = ring_start_16k + ring_len
+
+        if session.committed_16k_index < ring_start_16k:
+            session.committed_16k_index = ring_start_16k
+
+        chunk_g_end = ring_end_16k
+        chunk_g_start = max(ring_start_16k, chunk_g_end - chunk_16k_len)
+
+        # 1. Run Silero VAD on a level-normalized copy so quiet mics (AGC=false)
+        #    trigger VAD accurately while keeping DF-Arena input un-boosted.
+        vad_input = condition_waveform(
+            ring_16k,
+            remove_dc=True,
+            normalize_level=True,
+            normalize_mode="deadband",
+        )
         speech_segments = detect_speech(
-            torch.from_numpy(session.raw_ring),
+            torch.from_numpy(vad_input),
             threshold=cfg["vad_threshold"],
             sampling_rate=sample_rate,
             min_speech_duration_ms=250,
@@ -578,13 +711,11 @@ def _process_accumulate_live(
             speech_pad_ms=cfg["vad_speech_pad_ms"],
         )
         speech_segments, snr_rejected_segments = _filter_segments_by_snr(
-            session.raw_ring, speech_segments, cfg["snr_gate_db"], sample_rate
+            ring_16k, speech_segments, cfg["snr_gate_db"], sample_rate
         )
 
-        # Build exact per-sample VAD mask on raw_ring and merge segments separated
-        # by natural short pauses (<= max_preserved_pause_ms) so conversational
-        # speech stays intact without hard splicing.
-        ring_len = len(session.raw_ring)
+        # 2. Build per-sample VAD mask and merge segments separated by natural pauses
+        #    (<= max_preserved_pause_ms, default 800 ms).
         vad_mask = np.zeros(ring_len, dtype=np.bool_)
         merged_regions: list[list[int]] = []
         chunk_speech_samples = 0
@@ -597,8 +728,8 @@ def _process_accumulate_live(
 
             vad_mask[seg_start:seg_end] = True
 
-            g_start = session.raw_start_index + seg_start
-            g_end = session.raw_start_index + seg_end
+            g_start = ring_start_16k + seg_start
+            g_end = ring_start_16k + seg_end
             ov_start = max(g_start, chunk_g_start)
             ov_end = min(g_end, chunk_g_end)
             if ov_end > ov_start:
@@ -609,61 +740,105 @@ def _process_accumulate_live(
             else:
                 merged_regions.append([seg_start, seg_end])
 
-        # Append contiguous unconsumed natural-speech regions into speech_queue
-        new_consumed = session.consumed_raw_index
+        # 3. Commit ONLY pause-terminated regions (those followed by > max_pause_samples
+        #    of real silence, never an active region touching the 2s chunk boundary).
+        #    By construction, at most the single rightmost merged region stays live_tail.
+        live_tail_audio = np.empty(0, dtype=np.float32)
+        live_tail_mask = np.empty(0, dtype=np.bool_)
+        live_tail_g_start = -1
+        live_tail_g_end = -1
+
         for reg_start, reg_end in merged_regions:
-            g_start = session.raw_start_index + reg_start
-            g_end = session.raw_start_index + reg_end
-            if g_end <= session.consumed_raw_index:
+            g_start = ring_start_16k + reg_start
+            g_end = ring_start_16k + reg_end
+            if g_end <= session.committed_16k_index:
                 continue
 
-            take_g_start = max(g_start, session.consumed_raw_index)
+            take_g_start = max(g_start, session.committed_16k_index)
             if g_end <= take_g_start:
                 continue
 
-            rel_start = take_g_start - session.raw_start_index
-            rel_end = g_end - session.raw_start_index
-            seg_audio = session.raw_ring[rel_start:rel_end]
-            seg_mask = vad_mask[rel_start:rel_end]
+            rel_start = max(0, take_g_start - ring_start_16k)
+            rel_end = min(ring_len, g_end - ring_start_16k)
+            if rel_end <= rel_start:
+                continue
 
-            # Bit-exact continuation if immediately adjacent in time (or within natural pause);
-            # smooth 20 ms raised-cosine crossfade ONLY when long dead air was trimmed.
-            is_contiguous = (
-                session.last_appended_g_end >= 0
-                and (take_g_start - session.last_appended_g_end) <= 64
+            trailing_silence = ring_len - rel_end
+            if trailing_silence > max_pause_samples:
+                seg_audio = ring_16k[rel_start:rel_end]
+                seg_mask = vad_mask[rel_start:rel_end]
+                is_contiguous = (
+                    session.carry_last_g_end >= 0
+                    and (take_g_start - session.carry_last_g_end) <= 64
+                )
+                session.carry_audio, session.carry_mask = _append_with_crossfade(
+                    session.carry_audio,
+                    session.carry_mask,
+                    seg_audio,
+                    seg_mask,
+                    contiguous=is_contiguous,
+                    crossfade_samples=crossfade_samples,
+                )
+                session.carry_last_g_end = g_end
+                session.committed_16k_index = g_end
+            else:
+                live_tail_audio = ring_16k[rel_start:rel_end]
+                live_tail_mask = vad_mask[rel_start:rel_end]
+                live_tail_g_start = take_g_start
+                live_tail_g_end = g_end
+
+        # Bound carry_audio memory cleanly
+        max_carry = WINDOW_SAMPLES * 3
+        if len(session.carry_audio) > max_carry:
+            trim = len(session.carry_audio) - max_carry
+            session.carry_audio = session.carry_audio[trim:]
+            session.carry_mask = session.carry_mask[trim:]
+
+        def _combine_available() -> tuple[np.ndarray, np.ndarray, int]:
+            """Return (available_audio, available_mask, crossfade_used)."""
+            if len(session.carry_audio) == 0:
+                return live_tail_audio, live_tail_mask, 0
+            if len(live_tail_audio) == 0:
+                return session.carry_audio, session.carry_mask, 0
+            is_contig = (
+                session.carry_last_g_end >= 0
+                and live_tail_g_start >= 0
+                and (live_tail_g_start - session.carry_last_g_end) <= 64
             )
-            session.speech_queue, session.speech_mask_queue = _append_with_crossfade(
-                session.speech_queue,
-                session.speech_mask_queue,
-                seg_audio,
-                seg_mask,
-                contiguous=is_contiguous,
+            use_cf = (
+                0
+                if (
+                    is_contig
+                    or len(session.carry_audio) <= crossfade_samples
+                    or len(live_tail_audio) <= crossfade_samples
+                )
+                else crossfade_samples
             )
-            session.last_appended_g_end = g_end
-            if g_end > new_consumed:
-                new_consumed = g_end
+            a, m = _append_with_crossfade(
+                session.carry_audio,
+                session.carry_mask,
+                live_tail_audio,
+                live_tail_mask,
+                contiguous=is_contig,
+                crossfade_samples=crossfade_samples,
+            )
+            return a, m, use_cf
 
-        if new_consumed > session.consumed_raw_index:
-            session.consumed_raw_index = new_consumed
-
-        # Cap speech queue to 3 full windows to guarantee bounded memory
-        max_queue = WINDOW_SAMPLES * 3
-        if len(session.speech_queue) > max_queue:
-            trim = len(session.speech_queue) - max_queue
-            session.speech_queue = session.speech_queue[trim:]
-            session.speech_mask_queue = session.speech_mask_queue[trim:]
-
-        chunk_speech_fraction = min(1.0, chunk_speech_samples / float(max(1, chunk_len)))
+        avail_audio, avail_mask, cf_used = _combine_available()
+        chunk_speech_fraction = min(1.0, chunk_speech_samples / float(max(1, chunk_16k_len)))
 
         # Case 1: Pure silence in this chunk and not enough buffered speech for a full 4.04s window
-        if chunk_speech_samples == 0 and len(session.speech_queue) < WINDOW_SAMPLES:
+        if chunk_speech_samples == 0 and len(avail_audio) < WINDOW_SAMPLES:
             session.silent_chunks_since_speech += 1
             session.aggregator.record_silence()
             if session.silent_chunks_since_speech >= SILENT_CHUNKS_BEFORE_RESET:
-                session.speech_queue = np.empty(0, dtype=np.float32)
-                session.speech_mask_queue = np.empty(0, dtype=np.bool_)
-                session.last_appended_g_end = -1
-            collected_s = round(len(session.speech_queue) / float(sample_rate), 2)
+                session.carry_audio = np.empty(0, dtype=np.float32)
+                session.carry_mask = np.empty(0, dtype=np.bool_)
+                session.carry_last_g_end = -1
+                if len(live_tail_audio) == 0:
+                    session.committed_16k_index = ring_end_16k
+                avail_audio = np.empty(0, dtype=np.float32)
+            collected_s = round(len(avail_audio) / float(sample_rate), 2)
             log_diagnostic(
                 "chunk_no_speech",
                 session_id=session.session_id,
@@ -685,6 +860,8 @@ def _process_accumulate_live(
                 "speech_seconds_collected": collected_s,
                 "speech_seconds_required": required_seconds,
                 "chunk_speech_fraction": 0.0,
+                "dropped_chunks": session.dropped_chunks,
+                "duplicate_chunks": session.duplicate_chunks,
                 "message": "No speech detected.",
                 "session_summary": session.aggregator.evaluate(for_final_report=True)
                 if session.aggregator.windows
@@ -695,9 +872,9 @@ def _process_accumulate_live(
 
         # Case 2: Speech is accumulating, not yet 64,600 samples (~4.04 s).
         # NEVER score partial or collecting buffers!
-        if len(session.speech_queue) < WINDOW_SAMPLES:
+        if len(avail_audio) < WINDOW_SAMPLES:
             session.aggregator.record_collecting()
-            collected_s = round(len(session.speech_queue) / float(sample_rate), 2)
+            collected_s = round(len(avail_audio) / float(sample_rate), 2)
             log_diagnostic(
                 "chunk_collecting",
                 session_id=session.session_id,
@@ -719,32 +896,60 @@ def _process_accumulate_live(
                 "speech_seconds_collected": collected_s,
                 "speech_seconds_required": required_seconds,
                 "chunk_speech_fraction": round(chunk_speech_fraction, 4),
+                "dropped_chunks": session.dropped_chunks,
+                "duplicate_chunks": session.duplicate_chunks,
                 "message": f"Collecting speech... {collected_s:.1f} / 4.0 s",
                 "session_summary": session.aggregator.evaluate(for_final_report=True)
                 if session.aggregator.windows
                 else None,
             }
 
-        # Case 3: Emit 50%-overlapping full 64,600-sample windows (hop = 32,300 samples = 2.02 s)
+        # Case 3: Emit overlapping full 64,600-sample windows advancing by hop (~1.5 s)
         hop = max(1, int(mode_cfg.hop_samples))
         scored_windows: list[dict[str, Any]] = []
         last_reject_reason: Optional[str] = None
         windows_processed_this_call = 0
 
-        while len(session.speech_queue) >= WINDOW_SAMPLES and windows_processed_this_call < 2:
-            win_raw = session.speech_queue[:WINDOW_SAMPLES].copy()
-            win_mask = session.speech_mask_queue[:WINDOW_SAMPLES].copy()
-
-            # Advance queue by 50% overlap hop (keeps second half for next overlapping window!)
-            session.speech_queue = session.speech_queue[hop:]
-            session.speech_mask_queue = session.speech_mask_queue[hop:]
+        while len(avail_audio) >= WINDOW_SAMPLES and windows_processed_this_call < 4:
+            win_raw = avail_audio[:WINDOW_SAMPLES].copy()
+            win_mask = avail_mask[:WINDOW_SAMPLES].copy()
             windows_processed_this_call += 1
+
+            # Advance timeline by `hop` cleanly across carry_audio and live_tail_audio
+            carry_len = len(session.carry_audio)
+            carry_effective = max(0, carry_len - cf_used)
+            if carry_len > 0 and hop <= carry_effective:
+                session.carry_audio = session.carry_audio[hop:]
+                session.carry_mask = session.carry_mask[hop:]
+            elif carry_len > 0 and len(live_tail_audio) == 0:
+                session.carry_audio = session.carry_audio[hop:]
+                session.carry_mask = session.carry_mask[hop:]
+                if len(session.carry_audio) == 0:
+                    session.carry_last_g_end = -1
+            else:
+                consume_from_tail = max(0, hop - carry_effective)
+                session.carry_audio = np.empty(0, dtype=np.float32)
+                session.carry_mask = np.empty(0, dtype=np.bool_)
+                session.carry_last_g_end = -1
+                if live_tail_g_start >= 0:
+                    new_committed = min(live_tail_g_end, live_tail_g_start + consume_from_tail)
+                    session.committed_16k_index = max(session.committed_16k_index, new_committed)
+                    rel_s = max(0, session.committed_16k_index - ring_start_16k)
+                    rel_e = min(ring_len, live_tail_g_end - ring_start_16k)
+                    if rel_e > rel_s:
+                        live_tail_audio = ring_16k[rel_s:rel_e]
+                        live_tail_mask = vad_mask[rel_s:rel_e]
+                        live_tail_g_start = session.committed_16k_index
+                    else:
+                        live_tail_audio = np.empty(0, dtype=np.float32)
+                        live_tail_mask = np.empty(0, dtype=np.bool_)
+                        live_tail_g_start = -1
+
+            avail_audio, avail_mask, cf_used = _combine_available()
 
             win_start_s = session.total_speech_samples_emitted / float(sample_rate)
             win_end_s = (session.total_speech_samples_emitted + WINDOW_SAMPLES) / float(sample_rate)
             session.total_speech_samples_emitted += hop
-
-            vad_speech_ratio = float(np.mean(win_mask)) if len(win_mask) > 0 else 0.0
 
             win_audio = _apply_window_conditioning(win_raw, cfg["level_norm"], cfg["target_dbfs"])
             win_quality = analyze_audio_quality(win_audio, sample_rate, speech_mask=win_mask)
@@ -812,11 +1017,36 @@ def _process_accumulate_live(
                 session.windows_dumped,
             )
 
+            dump_debug_audio_window(
+                flow=session.source_mode,
+                window_audio=win_audio,
+                sample_rate=sample_rate,
+                window_index=rec.window_index,
+                infer_result=infer,
+                vad_speech_ratio=rec.speech_ratio,
+                session_id=session.session_id,
+                extra={
+                    "window_mode": "accumulate",
+                    "seq": seq,
+                    "start_s": rec.start_s,
+                    "end_s": rec.end_s,
+                    "orig_sample_rate": audio_meta.get("orig_sample_rate"),
+                    "orig_channels": audio_meta.get("orig_channels"),
+                    "dropped_chunks": session.dropped_chunks,
+                    "window_verdict": rec.window_verdict,
+                    "session_verdict": live_eval["verdict"],
+                    "smoothed_ai_pct": live_eval["smoothed_ai_probability"],
+                    "estimated_snr_db": rec.estimated_snr_db,
+                    "quality_flags": win_quality.get("quality_flags", []),
+                },
+            )
+
             log_diagnostic(
                 "window_scored",
                 session_id=session.session_id,
                 source_mode=session.source_mode,
                 window_index=rec.window_index,
+                seq=seq,
                 sample_rate=sample_rate,
                 channels=1,
                 orig_sample_rate=audio_meta.get("orig_sample_rate"),
@@ -845,20 +1075,22 @@ def _process_accumulate_live(
             )
 
         if not scored_windows:
-            collected_s = round(len(session.speech_queue) / float(sample_rate), 2)
+            collected_s = round(len(avail_audio) / float(sample_rate), 2)
             return {
                 "success": True,
-                "state": "collecting" if len(session.speech_queue) > 0 else "no_speech",
+                "state": "collecting" if len(avail_audio) > 0 else "no_speech",
                 "mode": "accumulate",
                 "source_mode": session.source_mode,
                 "speech_detected": False,
-                "collecting": len(session.speech_queue) > 0,
+                "collecting": len(avail_audio) > 0,
                 "provisional": None,
                 "rejected_reason": last_reject_reason,
                 "rejected_windows": session.aggregator.rejected_windows,
                 "speech_seconds_collected": collected_s,
                 "speech_seconds_required": required_seconds,
                 "chunk_speech_fraction": round(chunk_speech_fraction, 4),
+                "dropped_chunks": session.dropped_chunks,
+                "duplicate_chunks": session.duplicate_chunks,
                 "message": f"Window skipped ({last_reject_reason or 'insufficient speech'}). Gathering speech...",
                 "session_summary": session.aggregator.evaluate(for_final_report=True)
                 if session.aggregator.windows
@@ -873,6 +1105,7 @@ def _process_accumulate_live(
             cfg=cfg,
             sample_rate=sample_rate,
             window_mode_label="accumulate",
+            remaining_speech_samples=len(avail_audio),
         )
 
 
@@ -881,10 +1114,47 @@ def _process_live_detection(
     input_suffix: str,
     session_id: Optional[str],
     source: Optional[str] = None,
+    seq: Optional[int] = None,
 ) -> dict[str, Any]:
+    clean_sid = (session_id or "").strip()[:128] or None
+    source_mode = _resolve_source_mode(source, clean_sid)
+    cfg = get_verdict_config(source_mode)
+    mode_cfg: DetectionModeConfig = cfg["mode_cfg"]
+
+    session = (
+        _get_or_create_session(clean_sid, source_mode, mode_cfg, cfg["session_ttl_seconds"])
+        if clean_sid
+        else None
+    )
+
+    if cfg["mode"] == "accumulate" and session is not None:
+        try:
+            native_audio, native_sr, audio_meta = decode_native_audio_with_metadata(
+                input_path,
+                input_suffix,
+            )
+        except Exception as decode_error:
+            log_diagnostic(
+                "live_decode_error",
+                level=logging.WARNING,
+                session_id=session_id,
+                suffix=input_suffix,
+                error=str(decode_error),
+            )
+            raise HTTPException(
+                status_code=400,
+                detail="Could not decode live audio chunk.",
+            ) from decode_error
+
+        if len(native_audio) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Audio chunk is empty.",
+            )
+
+        return _process_accumulate_live(native_audio, native_sr, session, cfg, audio_meta, seq=seq)
+
     try:
-        # Remove DC offset + guard clipping at decode time; keep raw level uniform
-        # across the rolling buffer (deadband level conditioning runs per full window).
         audio, sample_rate, audio_meta = decode_and_prepare_audio_with_metadata(
             input_path,
             input_suffix,
@@ -910,7 +1180,17 @@ def _process_live_detection(
             detail="Audio chunk is empty.",
         )
 
-    clean_sid = (session_id or "").strip()[:128] or None
+    return _process_legacy_live(audio, sample_rate, session, cfg)
+
+
+def _process_live_detection_bytes(
+    payload: bytes,
+    input_suffix: str,
+    session_id: Optional[str],
+    source: Optional[str] = None,
+    seq: Optional[int] = None,
+) -> dict[str, Any]:
+    clean_sid = session_id.strip() if session_id and session_id.strip() else None
     source_mode = _resolve_source_mode(source, clean_sid)
     cfg = get_verdict_config(source_mode)
     mode_cfg: DetectionModeConfig = cfg["mode_cfg"]
@@ -921,10 +1201,36 @@ def _process_live_detection(
         else None
     )
 
-    if cfg["mode"] == "accumulate" and session is not None:
-        return _process_accumulate_live(audio, sample_rate, session, cfg, audio_meta)
+    try:
+        native_audio, native_sr, audio_meta = decode_native_audio_bytes_with_metadata(
+            payload,
+            input_suffix,
+        )
+    except Exception as decode_error:
+        log_diagnostic(
+            "live_decode_error",
+            level=logging.WARNING,
+            session_id=session_id,
+            suffix=input_suffix,
+            error=str(decode_error),
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Could not decode live audio chunk.",
+        ) from decode_error
 
-    return _process_legacy_live(audio, sample_rate, session, cfg)
+    if len(native_audio) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Audio chunk is empty.",
+        )
+
+    if cfg["mode"] == "accumulate" and session is not None:
+        return _process_accumulate_live(native_audio, native_sr, session, cfg, audio_meta, seq=seq)
+
+    audio_16k = resample_to_16k(native_audio, native_sr)[0] if native_sr != SAMPLE_RATE else native_audio
+    audio_16k = condition_waveform(audio_16k, remove_dc=True, normalize_level=False)
+    return _process_legacy_live(audio_16k, SAMPLE_RATE, session, cfg)
 
 
 @router.post("/live-detect")
@@ -932,6 +1238,7 @@ async def live_detect(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(default=None),
     source: Optional[str] = Form(default=None),
+    seq: Optional[int] = Form(default=None),
 ):
     if not file.filename:
         raise HTTPException(
@@ -941,41 +1248,32 @@ async def live_detect(
 
     input_suffix = Path(file.filename).suffix or ".webm"
 
-    temp_input = tempfile.NamedTemporaryFile(
-        suffix=input_suffix,
-        delete=False,
-    )
-
-    input_path = temp_input.name
-
     try:
-        total_bytes = 0
+        buf = bytearray()
         while True:
             chunk = await file.read(UPLOAD_CHUNK_BYTES)
             if not chunk:
                 break
-            total_bytes += len(chunk)
-            if total_bytes > MAX_LIVE_CHUNK_BYTES:
-                temp_input.close()
+            if len(buf) + len(chunk) > MAX_LIVE_CHUNK_BYTES:
                 raise HTTPException(
                     status_code=413,
                     detail="Audio chunk exceeds maximum supported size (20 MB).",
                 )
-            temp_input.write(chunk)
+            buf.extend(chunk)
 
-        temp_input.close()
-        if total_bytes == 0:
+        if len(buf) == 0:
             raise HTTPException(
                 status_code=400,
                 detail="Audio chunk is empty.",
             )
 
         return await asyncio.to_thread(
-            _process_live_detection,
-            input_path,
+            _process_live_detection_bytes,
+            bytes(buf),
             input_suffix,
             session_id,
             source,
+            seq,
         )
 
     except HTTPException:
@@ -992,11 +1290,6 @@ async def live_detect(
             status_code=500,
             detail="Live voice analysis failed due to an internal processing error.",
         )
-
-    finally:
-        if not temp_input.closed:
-            temp_input.close()
-        Path(input_path).unlink(missing_ok=True)
 
 
 @router.post("/live-detect/end")

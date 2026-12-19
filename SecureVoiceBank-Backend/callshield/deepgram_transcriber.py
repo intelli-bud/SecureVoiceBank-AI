@@ -4,8 +4,6 @@ import threading
 import time
 
 from dotenv import load_dotenv
-from deepgram import DeepgramClient
-from deepgram.core.events import EventType
 
 from callshield.stt_provider import STTProvider
 
@@ -32,6 +30,8 @@ class DeepgramTranscriber(STTProvider):
             raise RuntimeError(
                 "DEEPGRAM_API_KEY is not configured."
             )
+
+        from deepgram import DeepgramClient
 
         self.client = DeepgramClient(
             api_key=self.api_key
@@ -130,6 +130,8 @@ class DeepgramTranscriber(STTProvider):
                 )
 
                 with self.connection_context as connection:
+                    from deepgram.core.events import EventType
+
                     self.connection = connection
 
                     def _handle_open(_):

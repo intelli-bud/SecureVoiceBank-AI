@@ -8,6 +8,13 @@ from scipy.signal import resample_poly
 
 from audio.preprocessing import convert_to_wav, decode_audio_with_pyav
 
+try:
+    import torch
+    import torchaudio.functional as _ta_F
+except Exception:  # pragma: no cover - optional fallback if torchaudio unavailable
+    torch = None
+    _ta_F = None
+
 
 TARGET_SAMPLE_RATE = 16000
 _EPS = 1e-8
@@ -62,17 +69,37 @@ def _sanitize_and_mono(audio: np.ndarray) -> tuple[np.ndarray, int]:
 
 
 def resample_to_16k(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, int]:
-    """Anti-aliased polyphase resample to 16 kHz float32."""
+    """
+    High-fidelity anti-aliased resample to 16 kHz float32.
+
+    Uses wide-passband Kaiser-windowed sinc resampling (torchaudio, width=64,
+    rolloff=0.99) when available so 6.5-7.9 kHz human voice harmonics are
+    preserved without creating a neural-vocoder-like spectral cliff. Falls back
+    to high-order scipy polyphase Kaiser-14 resampling if torchaudio is absent.
+    """
     sr = int(sample_rate)
     if sr <= 0:
         raise ValueError(f"Invalid sample rate: {sample_rate}")
-    if sr == TARGET_SAMPLE_RATE or len(audio) == 0:
-        return audio.astype(np.float32, copy=False), TARGET_SAMPLE_RATE
+    arr = np.asarray(audio, dtype=np.float32)
+    if sr == TARGET_SAMPLE_RATE or len(arr) == 0:
+        return arr.astype(np.float32, copy=False), TARGET_SAMPLE_RATE
+
+    if _ta_F is not None and torch is not None:
+        with torch.inference_mode():
+            t_in = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
+            t_out = _ta_F.resample(
+                t_in,
+                orig_freq=sr,
+                new_freq=TARGET_SAMPLE_RATE,
+                lowpass_filter_width=64,
+                rolloff=0.99,
+            )
+            return t_out.numpy().astype(np.float32, copy=False), TARGET_SAMPLE_RATE
 
     gcd = math.gcd(sr, TARGET_SAMPLE_RATE)
     up = TARGET_SAMPLE_RATE // gcd
     down = sr // gcd
-    resampled = resample_poly(audio.astype(np.float32, copy=False), up, down).astype(np.float32)
+    resampled = resample_poly(arr, up, down, window=("kaiser", 14.0)).astype(np.float32)
     return resampled, TARGET_SAMPLE_RATE
 
 
@@ -498,6 +525,139 @@ def decode_and_prepare_audio_with_metadata(
     finally:
         if wav_path:
             Path(wav_path).unlink(missing_ok=True)
+
+
+def decode_native_audio_with_metadata(
+    input_path: str,
+    input_suffix: str,
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """
+    Decode audio to 1D finite float32 mono at its NATIVE sample rate (without
+    resampling or DC removal yet). Used by streaming live/VoIP sessions so the
+    rolling ring buffer can be resampled continuously in one pass with zero
+    per-chunk FIR edge transients or DC step discontinuities.
+    """
+    suffix = (input_suffix or "").lower()
+    wav_path = None
+    try:
+        if suffix in (".wav", ".flac", ".ogg"):
+            try:
+                raw_audio, orig_sr = sf.read(input_path, dtype="float32", always_2d=False)
+                mono, orig_channels = _sanitize_and_mono(raw_audio)
+                sr = int(orig_sr)
+                meta = {
+                    "orig_sample_rate": sr,
+                    "sample_rate": sr,
+                    "orig_channels": orig_channels,
+                    "channels": 1,
+                    "orig_duration_s": round(len(mono) / float(max(1, sr)), 4),
+                    "prepared_duration_s": round(len(mono) / float(max(1, sr)), 4),
+                    "decode_backend": "soundfile-native",
+                }
+                return mono, sr, meta
+            except Exception:
+                pass
+
+        # Fallback for WebM/Opus/MP3/M4A/AAC -> decode via PyAV/ffmpeg at 16 kHz
+        try:
+            audio, sr, meta = decode_audio_with_pyav(input_path, TARGET_SAMPLE_RATE)
+        except Exception:
+            wav_path = convert_to_wav(input_path)
+            audio, sr, meta = load_audio_with_metadata(wav_path)
+            meta["decode_backend"] = "ffmpeg->soundfile"
+        meta["sample_rate"] = int(sr)
+        meta["channels"] = 1
+        meta["prepared_duration_s"] = round(len(audio) / float(max(1, int(sr))), 4)
+        return audio, int(sr), meta
+    finally:
+        if wav_path:
+            Path(wav_path).unlink(missing_ok=True)
+
+
+def decode_native_audio_bytes_with_metadata(
+    payload: bytes,
+    input_suffix: str,
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """
+    Decode audio bytes directly in memory to 1D finite float32 mono at its NATIVE
+    sample rate (zero temp files / zero disk I/O for WAV/FLAC/OGG/PyAV streams).
+    Falls back to a temporary file only if ffmpeg conversion is required.
+    """
+    import io
+    import tempfile
+
+    suffix = (input_suffix or "").lower()
+    if suffix in (".wav", ".flac", ".ogg"):
+        try:
+            raw_audio, orig_sr = sf.read(io.BytesIO(payload), dtype="float32", always_2d=False)
+            mono, orig_channels = _sanitize_and_mono(raw_audio)
+            sr = int(orig_sr)
+            meta = {
+                "orig_sample_rate": sr,
+                "sample_rate": sr,
+                "orig_channels": orig_channels,
+                "channels": 1,
+                "orig_duration_s": round(len(mono) / float(max(1, sr)), 4),
+                "prepared_duration_s": round(len(mono) / float(max(1, sr)), 4),
+                "decode_backend": "soundfile-memory",
+            }
+            return mono, sr, meta
+        except Exception:
+            pass
+
+    # Try in-memory PyAV decode before touching disk
+    try:
+        import av
+
+        container = av.open(io.BytesIO(payload))
+        try:
+            stream = next((s for s in container.streams if s.type == "audio"), None)
+            if stream is None:
+                raise RuntimeError("No audio stream found in container")
+            orig_sr = int(stream.rate or TARGET_SAMPLE_RATE)
+            orig_channels = int(stream.channels or 1)
+            resampler = av.audio.resampler.AudioResampler(
+                format="flt",
+                layout="mono",
+                rate=TARGET_SAMPLE_RATE,
+            )
+            chunks: list[np.ndarray] = []
+            for frame in container.decode(stream):
+                for resampled in resampler.resample(frame):
+                    arr = resampled.to_ndarray()
+                    chunks.append(arr.reshape(-1).astype(np.float32, copy=False))
+            for resampled in resampler.resample(None):
+                arr = resampled.to_ndarray()
+                chunks.append(arr.reshape(-1).astype(np.float32, copy=False))
+        finally:
+            container.close()
+
+        audio = np.concatenate(chunks, axis=0) if chunks else np.empty(0, dtype=np.float32)
+        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+        meta = {
+            "orig_sample_rate": orig_sr,
+            "sample_rate": TARGET_SAMPLE_RATE,
+            "orig_channels": orig_channels,
+            "channels": 1,
+            "orig_duration_s": round(len(audio) / float(TARGET_SAMPLE_RATE), 4),
+            "prepared_duration_s": round(len(audio) / float(TARGET_SAMPLE_RATE), 4),
+            "decode_backend": "pyav-memory",
+        }
+        return audio, TARGET_SAMPLE_RATE, meta
+    except Exception:
+        pass
+
+    # Final fallback: write temp file for ffmpeg
+    temp_input = tempfile.NamedTemporaryFile(suffix=suffix or ".webm", delete=False)
+    input_path = temp_input.name
+    try:
+        temp_input.write(payload)
+        temp_input.close()
+        return decode_native_audio_with_metadata(input_path, suffix)
+    finally:
+        if not temp_input.closed:
+            temp_input.close()
+        Path(input_path).unlink(missing_ok=True)
 
 
 def decode_and_prepare_audio(input_path: str, input_suffix: str) -> tuple[np.ndarray, int]:

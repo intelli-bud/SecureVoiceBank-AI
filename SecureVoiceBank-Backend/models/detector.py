@@ -16,6 +16,7 @@ from models.temporal import (
     get_mode_config,
 )
 from utils.audio_utils import analyze_audio_quality
+from utils.debug_audio import dump_debug_audio_window
 from utils.logging_utils import log_diagnostic
 
 # ============================================================
@@ -170,7 +171,9 @@ class VoiceDetector:
             raise ValueError(f"Expected 1D mono audio window, got shape {arr.shape}")
         if len(arr) == 0:
             raise ValueError("Cannot run inference on empty audio window.")
-        if not np.all(np.isfinite(arr)):
+        nan_count = int(np.isnan(arr).sum())
+        inf_count = int(np.isinf(arr).sum())
+        if nan_count > 0 or inf_count > 0:
             arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
         t0 = time.perf_counter()
@@ -210,19 +213,35 @@ class VoiceDetector:
             temperature=temperature,
         )
 
+        peak = float(np.max(np.abs(arr)))
+        clipping_pct = float(np.mean(np.abs(arr) >= 0.99) * 100.0)
+        id2label_raw = getattr(self.model.config, "id2label", {}) or {}
+        label_mapping = {
+            "id2label": {str(k): str(v) for k, v in id2label_raw.items()},
+            "spoof_idx": int(self.spoof_idx),
+            "bonafide_idx": int(self.bonafide_idx),
+        }
+
         return {
             "ai_probability": float(cal_ai_prob),
             "genuine_probability": float(1.0 - cal_ai_prob),
             "raw_ai_probability": float(raw_ai_prob),
             "raw_genuine_probability": float(1.0 - raw_ai_prob),
             "raw_logits": [round(spoof_logit, 4), round(bonafide_logit, 4)],
+            "raw_logits_by_index": [round(raw_logits[0], 6), round(raw_logits[1], 6)],
             "logit_diff": round(logit_diff, 4),
             "temperature": float(temperature),
             "inference_ms": inference_ms,
             "amp_min": round(float(np.min(arr)), 5),
             "amp_max": round(float(np.max(arr)), 5),
+            "peak": round(peak, 6),
+            "clipping_pct": round(clipping_pct, 4),
+            "nan_count": nan_count,
+            "inf_count": inf_count,
             "rms": round(float(np.sqrt(np.mean(arr * arr))), 6),
             "dtype": str(arr.dtype),
+            "model_dtype": "float16" if (self.use_half and self.device.startswith("cuda")) else "float32",
+            "label_mapping": label_mapping,
             "num_samples": len(arr),
             "duration_s": round(len(arr) / float(SAMPLE_RATE), 3),
         }
@@ -317,6 +336,7 @@ class VoiceDetector:
         audio: np.ndarray,
         source_mode: str = "upload",
         audio_quality: Optional[dict[str, Any]] = None,
+        debug_tag: Optional[str] = None,
     ) -> dict[str, Any]:
         if not isinstance(audio, np.ndarray):
             raise TypeError("Audio must be a NumPy array.")
@@ -352,6 +372,25 @@ class VoiceDetector:
                 quality=win_quality,
                 start_s=start_seconds,
                 end_s=end_seconds,
+            )
+
+            dump_debug_audio_window(
+                flow=cfg.mode,
+                window_audio=win_audio,
+                sample_rate=SAMPLE_RATE,
+                window_index=index,
+                infer_result=result,
+                vad_speech_ratio=rec.speech_ratio,
+                session_id=debug_tag,
+                extra={
+                    "start_s": round(start_seconds, 3),
+                    "end_s": round(end_seconds, 3),
+                    "is_padded": win_quality["is_padded"],
+                    "window_verdict": rec.window_verdict,
+                    "smoothed_ai_pct": rec.smoothed_ai_pct,
+                    "estimated_snr_db": rec.estimated_snr_db,
+                    "quality_flags": win_quality.get("quality_flags", []),
+                },
             )
 
             window_results.append(
