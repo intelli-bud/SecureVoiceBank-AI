@@ -8415,8 +8415,8 @@ label,
     margin-top: 18px;
     padding: 12px 14px;
     border-radius: 12px;
-    border: 1px dashed rgba(120, 252, 214, 0.25);
-    background: rgba(10, 14, 13, 0.72);
+    border: 1px solid #e2e8f0;
+    background: #f8fafc;
     font-size: 12px;
 }
 
@@ -8425,8 +8425,8 @@ label,
     align-items: center;
     gap: 6px;
     cursor: pointer;
-    color: var(--primary, #78fcd6);
-    font-weight: 600;
+    color: #4338ca;
+    font-weight: 700;
     letter-spacing: 0.05em;
 }
 
@@ -8440,21 +8440,22 @@ label,
 .voip-diag-grid > div {
     padding: 8px 10px;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
 }
 
 .voip-diag-grid span {
     display: block;
     font-size: 10px;
     text-transform: uppercase;
-    color: #8d9a95;
+    color: #64748b;
+    font-weight: 600;
     margin-bottom: 3px;
 }
 
 .voip-diag-grid strong {
     font-size: 12px;
-    color: #e7eceb;
+    color: #0f172a;
     word-break: break-word;
 }
 

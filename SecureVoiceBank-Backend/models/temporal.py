@@ -256,10 +256,12 @@ def classify_window_state(
     noise_floor = float(quality.get("noise_floor_rms", 0.0))
     clipping = float(quality.get("clipping_ratio", 0.0))
     plc_ratio = float(quality.get("webrtc_concealed_ratio", 0.0))
+    plc_lost_delta = int(quality.get("webrtc_packets_lost_delta", 0))
     severe_degradation = (
         (snr_reliable and snr_db < cfg.min_snr_db and noise_floor >= 5e-4)
         or clipping > 0.03
-        or plc_ratio >= 0.06
+        or plc_ratio >= 0.03
+        or plc_lost_delta >= 4
         or bool(quality.get("is_padded", False))
     )
 

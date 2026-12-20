@@ -497,3 +497,127 @@ import({json.dumps(mod_url)}).then((m) => {{
     assert (seq, sr, flags) == (42, 48000, 3)
     expected = np.array([0.0, 0.125, -0.5, 0.9995, -0.9995, 0.0], dtype=np.float32)
     assert np.array_equal(pcm, expected)
+
+
+# =============================================================================
+# 9. REAL-AUDIO VOIP EDGE CONDITIONS (TURN-TAKING, NOISE, 16k+PLC, INTERRUPTED,
+#    ECHO/DOUBLE-TALK QUALITY GATE & CALLSHIELD INDEPENDENCE)
+# =============================================================================
+
+
+def _add_pink_noise(audio: np.ndarray, snr_db: float = 15.0, sample_rate: int = 16000, seed: int = 42) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    active = audio[np.abs(audio) > 0.005]
+    sig_rms = float(np.sqrt(np.mean(active**2))) if len(active) else 0.05
+    n = len(audio)
+    white = rng.normal(0.0, 1.0, size=n).astype(np.float32)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sample_rate)
+    scale = 1.0 / np.maximum(freqs, 20.0) ** 0.5
+    scale[0] = 0.0
+    noise = np.fft.irfft(np.fft.rfft(white) * scale, n=n).astype(np.float32)
+    noise_rms = float(np.sqrt(np.mean(noise**2))) + 1e-8
+    noise *= (sig_rms / (10.0 ** (snr_db / 20.0))) / noise_rms
+    return np.clip(audio + noise, -0.98, 0.98).astype(np.float32)
+
+
+def _simulate_plc(audio: np.ndarray, sample_rate: int = 16000, loss_rate: float = 0.03, seed: int = 7) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    out = audio.copy()
+    step = int(sample_rate * 0.02)
+    for i in range(step, len(out) - step, step):
+        if rng.random() < loss_rate:
+            out[i : i + step] = out[i - step : i] * 0.75
+    return out
+
+
+def test_voip_two_genuine_humans_turn_taking_and_interrupted_opus24k():
+    humans = _load_val_clips("human", 2)
+    a_16, _ = sf.read(humans[0]["path"], dtype="float32")
+    b_16, _ = sf.read(humans[1]["path"], dtype="float32")
+    a_14 = np.tile(a_16, (16000 * 14 // len(a_16)) + 1)[: 16000 * 14]
+    b_14 = np.tile(b_16, (16000 * 14 // len(b_16)) + 1)[: 16000 * 14]
+
+    # 9a. Two distinct genuine speakers turn-taking with natural pauses over 24 kbps Opus WS
+    conv_16 = np.concatenate([
+        a_14[: 16000 * 7],
+        np.zeros(int(16000 * 1.0), dtype=np.float32),
+        b_14[: 16000 * 7],
+        np.zeros(int(16000 * 0.4), dtype=np.float32),
+        a_14[16000 * 7 :],
+        np.zeros(int(16000 * 1.0), dtype=np.float32),
+        b_14[16000 * 7 :],
+    ])
+    ups_tt, fin_tt = _stream_ws(_opus_48k(conv_16, 24000), 48000, "voip", f"tt-{uuid.uuid4().hex[:6]}")
+    summ_tt = fin_tt["session_summary"]
+    assert summ_tt["valid_speech_windows"] >= 5
+    assert summ_tt["verdict"] == "GENUINE", f"Two genuine humans misclassified: {summ_tt}"
+    assert all(u.get("session_verdict") != "AI" for u in ups_tt if u.get("state") == "scored")
+
+    # 9b. Interrupted genuine conversation (1.8-2.0s bursts separated by 0.6-0.9s pauses)
+    bursts = []
+    for k in range(5):
+        s_a = a_14[k * 28000 : k * 28000 + 28000]
+        s_b = b_14[k * 32000 : k * 32000 + 30000]
+        bursts.extend([s_a, np.zeros(10000, dtype=np.float32), s_b, np.zeros(14000, dtype=np.float32)])
+    ups_int, fin_int = _stream_ws(_opus_48k(np.concatenate(bursts), 24000), 48000, "voip", f"int-{uuid.uuid4().hex[:6]}")
+    summ_int = fin_int["session_summary"]
+    assert summ_int["valid_speech_windows"] >= 4
+    assert summ_int["verdict"] in ("GENUINE", "UNCERTAIN")
+    assert all(u.get("session_verdict") != "AI" for u in ups_int if u.get("state") == "scored")
+
+
+def test_voip_genuine_15db_pink_noise_and_16kbps_plc_zero_false_ai():
+    humans = _load_val_clips("human", 2)
+    a_16, _ = sf.read(humans[0]["path"], dtype="float32")
+    b_16, _ = sf.read(humans[1]["path"], dtype="float32")
+    combined = np.concatenate([a_16[: 16000 * 10], b_16[: 16000 * 10]])
+
+    # 9c. 15 dB pink room noise over 24 kbps Opus WS
+    noisy_48 = _opus_48k(_add_pink_noise(combined, snr_db=15.0), 24000)
+    ups_n, fin_n = _stream_ws(noisy_48, 48000, "voip", f"noise-{uuid.uuid4().hex[:6]}")
+    assert fin_n["session_summary"]["valid_speech_windows"] >= 3
+    assert fin_n["session_summary"]["verdict"] in ("GENUINE", "UNCERTAIN"), f"15 dB noise caused false AI: {fin_n}"
+    assert all(u.get("session_verdict") != "AI" for u in ups_n if u.get("state") == "scored")
+
+    # 9d. 16 kbps Opus + 3% PLC with matching WebRTC getStats() concealment telemetry
+    plc_48 = _opus_48k(_simulate_plc(combined, loss_rate=0.03), 16000)
+    ups_p, fin_p = _stream_ws(
+        plc_48,
+        48000,
+        "voip",
+        f"plc16-{uuid.uuid4().hex[:6]}",
+        stats={"codec": "audio/opus", "bitrate_kbps": 16.0, "packets_lost_delta": 5, "concealed_ratio": 0.04},
+    )
+    assert fin_p["session_summary"]["verdict"] != "AI", f"16k Opus + 3% PLC caused false AI: {fin_p}"
+    assert all(u.get("session_verdict") != "AI" for u in ups_p if u.get("state") == "scored")
+
+
+def test_callshield_independence_and_echo_quality_gate():
+    from ai.local_rules import analyze_with_local_rules
+
+    # CallShield flags OTP scam demand as HIGH/CRITICAL while genuine human voice stays GENUINE VOICE
+    scam = analyze_with_local_rules(
+        "Hello, I am calling from your bank fraud department. Your account will be blocked immediately unless you share the OTP you just received."
+    )
+    assert scam["risk_level"] in ("HIGH", "CRITICAL")
+    assert scam["risk_score"] >= 80
+
+    h_clip = _load_val_clips("human", 1)[0]
+    h16, _ = sf.read(h_clip["path"], dtype="float32")
+    _, fin_h = _stream_ws(_opus_48k(h16, 24000), 48000, "voip", f"indep-{uuid.uuid4().hex[:6]}")
+    assert fin_h["session_summary"]["verdict"] == "GENUINE"
+    assert fin_h["session_summary"]["classification"] == "GENUINE VOICE"
+
+    # Acoustic echo quality_gate check on real speech: clean unflagged, 80 ms echo (alpha=0.55) flagged
+    win_clean = preprocess(h16[:NATIVE_WINDOW_SAMPLES], TARGET_SAMPLE_RATE)
+    q_clean = quality_gate(win_clean, TARGET_SAMPLE_RATE, mode="voip", speech_mask=np.ones(len(win_clean), dtype=bool))
+    assert q_clean["echo_detected"] is False
+
+    delay = int(0.08 * TARGET_SAMPLE_RATE)
+    echoed = win_clean.copy()
+    echoed[delay:] += 0.55 * win_clean[:-delay]
+    echoed = np.clip(echoed, -0.95, 0.95)
+    q_echo = quality_gate(echoed, TARGET_SAMPLE_RATE, mode="voip", speech_mask=np.ones(len(echoed), dtype=bool))
+    assert q_echo["echo_detected"] is True
+    assert "echo_detected" in q_echo["quality_flags"]
+    assert q_echo["quality_score"] < q_clean["quality_score"]
