@@ -284,10 +284,14 @@ function AudioAnalyzer() {
             }
 
             if (!response.ok) {
-                throw new Error(
-                    data.detail ||
-                    `Voice analysis failed (HTTP ${response.status}).`
-                );
+                let errMsg = `Voice analysis failed (HTTP ${response.status}).`;
+                if (typeof data.detail === "string") {
+                    errMsg = data.detail;
+                } else if (data.detail && typeof data.detail === "object") {
+                    const prefix = data.detail.ui_state ? `${data.detail.ui_state}: ` : "";
+                    errMsg = `${prefix}${data.detail.message || errMsg}`;
+                }
+                throw new Error(errMsg);
             }
 
             // Handle files that contain no usable speech.
@@ -1188,7 +1192,25 @@ function AudioAnalyzer() {
                                     <div>
                                         <span>Aggregation method</span>
                                         <strong>
-                                            Average window probability
+                                            Quality-weighted calibrated smoothing
+                                        </strong>
+                                    </div>
+
+                                    {analysisResult.latency_ms != null && (
+                                        <div>
+                                            <span>Mean GPU latency</span>
+                                            <strong>
+                                                {analysisResult.latency_ms} ms / window
+                                            </strong>
+                                        </div>
+                                    )}
+
+                                    <div>
+                                        <span>Calibration</span>
+                                        <strong>
+                                            {analysisResult.calibration_verified
+                                                ? "Verified (OOF Platt)"
+                                                : "Uncalibrated raw"}
                                         </strong>
                                     </div>
 

@@ -319,16 +319,17 @@ def test_preprocessing_no_stereo_sign_cancellation_no_clipping_no_double_norm():
     assert float(np.max(np.abs(guarded))) <= 0.981
 
 
-def test_temporal_aggregator_prevents_single_and_double_window_false_ai():
+def test_temporal_aggregator_prevents_single_window_false_ai_and_supports_fast_switch():
     cfg = get_mode_config("voip")
     assert cfg.smoothing_n >= 5
-    assert cfg.ai_threshold >= 85.0
-    assert cfg.min_consecutive_ai >= 3
-    assert cfg.ai_majority_ratio >= 0.60
+    assert cfg.calibration_verified is True
+    assert cfg.ai_threshold >= 60.0
+    assert cfg.min_consecutive_ai >= 2
+    assert cfg.ai_majority_ratio >= 0.50
 
     clean_q = {"duration_s": 4.04, "speech_ratio": 0.85, "rms_dbfs": -20.0, "estimated_snr_db": 25.0, "degraded_quality": False, "quality_score": 1.0}
 
-    # Genuine call with a single extreme 98.73% AI outlier (reproducing the reported bug!)
+    # Genuine call with a single extreme 98.73% AI outlier (never flips live verdict to AI!)
     agg = TemporalVoiceAggregator(cfg)
     for p in [0.04, 0.06, 0.12, 0.4149, 0.9873, 0.05, 0.03]:
         agg.add_window([0.0, 0.0], 0.0, p, p, clean_q)
@@ -337,27 +338,28 @@ def test_temporal_aggregator_prevents_single_and_double_window_false_ai():
 
     final = agg.evaluate(for_final_report=True)
     assert final["verdict"] == "GENUINE"
-    assert final["classification"] == "GENUINE HUMAN"
+    assert final["classification"] == "GENUINE VOICE"
     assert final["peak_ai_probability"] == pytest.approx(98.73, abs=0.05)
     assert final["average_genuine_probability"] > 80.0
     assert final["ai_windows"] == 1
-    assert final["genuine_windows"] == 6
+    assert final["genuine_windows"] == 5
 
-    # Two back-to-back 95% AI glitches (only 2 consecutive < 3, 2/5 = 40% < 60%) -> NEVER AI!
+    # Two back-to-back high-confidence AI windows (>= fast_switch_threshold) trigger fast human->AI switch
     agg2 = TemporalVoiceAggregator(cfg)
     for p in [0.05, 0.08, 0.04, 0.95, 0.96]:
         agg2.add_window([0.0, 0.0], 0.0, p, p, clean_q)
     ev2 = agg2.evaluate(for_final_report=False)
-    assert ev2["verdict"] == "UNCERTAIN", f"2 spikes should prefer UNCERTAIN over AI: {ev2}"
+    assert ev2["verdict"] == "AI", f"2 consecutive clean >=82% AI windows must trigger fast human->AI switch: {ev2}"
+    assert ev2["mixed_speech_detected"] is True
 
-    # 3 consecutive AI windows >= 85% and >= 60% of last 5 -> AI / SPOOF confirmed!
+    # Sustained AI windows -> AI / SYNTHETIC VOICE DETECTED confirmed
     agg3 = TemporalVoiceAggregator(cfg)
     for p in [0.05, 0.08, 0.92, 0.95, 0.97]:
         agg3.add_window([0.0, 0.0], 0.0, p, p, clean_q)
     ev3 = agg3.evaluate(for_final_report=False)
     assert ev3["verdict"] == "AI"
-    assert ev3["classification"] == "AI / SPOOF"
-    assert ev3["smoothed_ai_probability"] >= 85.0
+    assert ev3["classification"] == "AI / SYNTHETIC VOICE DETECTED"
+    assert ev3["smoothed_ai_probability"] >= cfg.ai_threshold
 
 
 # =============================================================================
@@ -389,7 +391,7 @@ def test_voip_two_genuine_humans_normal_conversation():
 
     assert summary["valid_speech_windows"] >= 5
     assert summary["verdict"] == "GENUINE", f"Two genuine humans wrongly classified: {summary}"
-    assert summary["classification"] == "GENUINE HUMAN"
+    assert summary["classification"] == "GENUINE VOICE"
     assert all(r["call_verdict"] != "AI" for r in rows), "False AI alert flashed mid-call!"
 
 
@@ -461,7 +463,7 @@ def test_voip_ai_cloned_speech_detected():
 
     assert summary["valid_speech_windows"] >= 5
     assert summary["verdict"] == "AI", f"AI cloned speech missed: {summary}"
-    assert summary["classification"] == "AI / SPOOF"
+    assert summary["classification"] == "AI / SYNTHETIC VOICE DETECTED"
     assert summary["max_consecutive_ai"] >= 3
 
 
@@ -532,7 +534,7 @@ def test_independence_from_callshield_social_engineering():
     voip_48k = opus_webrtc_roundtrip_48k(human_16k, bitrate=24000)
     _, voice_summary = replay_voip_call(voip_48k, label="human_scammer_voice")
     assert voice_summary["verdict"] == "GENUINE"
-    assert voice_summary["classification"] == "GENUINE HUMAN"
+    assert voice_summary["classification"] == "GENUINE VOICE"
 
 
 def test_labeled_voip_corpus_metrics_and_confusion_matrix():

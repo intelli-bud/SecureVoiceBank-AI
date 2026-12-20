@@ -9,6 +9,7 @@ import torch
 from huggingface_hub import snapshot_download
 from transformers import pipeline
 
+from audio.core import preprocess as shared_preprocess, quality_gate as shared_quality_gate
 from models.temporal import (
     CLASSIFICATION_LABELS,
     TemporalVoiceAggregator,
@@ -160,6 +161,8 @@ class VoiceDetector:
         self,
         audio_window: np.ndarray,
         temperature: float = 1.0,
+        platt_a: float = 1.0,
+        platt_b: float = 0.0,
     ) -> dict[str, Any]:
         """
         Run DF-Arena 1B on a single 1D 16 kHz float32 audio window and return
@@ -211,6 +214,8 @@ class VoiceDetector:
             spoof_logit=spoof_logit,
             bonafide_logit=bonafide_logit,
             temperature=temperature,
+            platt_a=platt_a,
+            platt_b=platt_b,
         )
 
         peak = float(np.max(np.abs(arr)))
@@ -231,6 +236,8 @@ class VoiceDetector:
             "raw_logits_by_index": [round(raw_logits[0], 6), round(raw_logits[1], 6)],
             "logit_diff": round(logit_diff, 4),
             "temperature": float(temperature),
+            "platt_a": float(platt_a),
+            "platt_b": float(platt_b),
             "inference_ms": inference_ms,
             "amp_min": round(float(np.min(arr)), 5),
             "amp_max": round(float(np.max(arr)), 5),
@@ -250,9 +257,16 @@ class VoiceDetector:
         self,
         audio_window: np.ndarray,
         temperature: float = 1.0,
+        platt_a: float = 1.0,
+        platt_b: float = 0.0,
     ) -> dict[str, Any]:
         """Public wrapper for scoring a single validated 16 kHz mono float32 window."""
-        return self._analyze_window(audio_window, temperature=temperature)
+        return self._analyze_window(
+            audio_window,
+            temperature=temperature,
+            platt_a=platt_a,
+            platt_b=platt_b,
+        )
 
     def detect_provisional_repeat(self, audio):
         """
@@ -337,6 +351,7 @@ class VoiceDetector:
         source_mode: str = "upload",
         audio_quality: Optional[dict[str, Any]] = None,
         debug_tag: Optional[str] = None,
+        window_infer_fn: Optional[Any] = None,
     ) -> dict[str, Any]:
         if not isinstance(audio, np.ndarray):
             raise TypeError("Audio must be a NumPy array.")
@@ -349,21 +364,50 @@ class VoiceDetector:
 
         aggregator = TemporalVoiceAggregator(cfg)
         window_results: list[dict[str, Any]] = []
+        latencies_ms: list[float] = []
 
         for index, window_data in enumerate(windows, start=1):
             start_seconds = window_data["start"] / float(SAMPLE_RATE)
             end_seconds = window_data["end"] / float(SAMPLE_RATE)
-            win_audio = window_data["audio"]
+            # Apply the exact same per-window DC cleanup + clip guard as Live/VoIP
+            # so Upload, F2, and F3 feed bit-consistent float32 tensors to DF-Arena.
+            win_audio = shared_preprocess(
+                window_data["audio"],
+                SAMPLE_RATE,
+                remove_dc=True,
+                clip_ceiling=0.98,
+            )
 
-            win_quality = analyze_audio_quality(win_audio, SAMPLE_RATE)
-            win_quality["is_padded"] = bool(window_data.get("is_padded", False))
+            win_quality = shared_quality_gate(
+                win_audio,
+                SAMPLE_RATE,
+                mode=cfg.mode,
+                min_speech_ratio=cfg.min_speech_ratio,
+                min_rms_dbfs=cfg.min_rms_dbfs,
+                min_snr_db=cfg.min_snr_db,
+                is_padded=bool(window_data.get("is_padded", False)),
+            )
             if audio_quality and "speech_ratio" in audio_quality:
                 win_quality["speech_ratio"] = max(
                     win_quality["speech_ratio"],
                     float(audio_quality["speech_ratio"]),
                 )
 
-            result = self._analyze_window(win_audio, temperature=cfg.temperature)
+            if window_infer_fn is not None:
+                result = window_infer_fn(
+                    win_audio,
+                    temperature=cfg.temperature,
+                    platt_a=cfg.platt_a,
+                    platt_b=cfg.platt_b,
+                )
+            else:
+                result = self._analyze_window(
+                    win_audio,
+                    temperature=cfg.temperature,
+                    platt_a=cfg.platt_a,
+                    platt_b=cfg.platt_b,
+                )
+            latencies_ms.append(float(result.get("inference_ms", 0.0)))
             rec = aggregator.add_window(
                 raw_logits=result["raw_logits"],
                 logit_diff=result["logit_diff"],
@@ -389,7 +433,10 @@ class VoiceDetector:
                     "window_verdict": rec.window_verdict,
                     "smoothed_ai_pct": rec.smoothed_ai_pct,
                     "estimated_snr_db": rec.estimated_snr_db,
+                    "quality_gate_status": win_quality.get("status"),
+                    "quality_score": win_quality.get("quality_score"),
                     "quality_flags": win_quality.get("quality_flags", []),
+                    "calibration_verified": cfg.calibration_verified,
                 },
             )
 
@@ -408,6 +455,8 @@ class VoiceDetector:
                     "speech_ratio": rec.speech_ratio,
                     "rms_dbfs": rec.rms_dbfs,
                     "estimated_snr_db": rec.estimated_snr_db,
+                    "quality_score": rec.quality_score,
+                    "latency_ms": result.get("inference_ms"),
                     "is_padded": win_quality["is_padded"],
                 }
             )
@@ -436,6 +485,7 @@ class VoiceDetector:
             )
 
         summary = aggregator.evaluate(for_final_report=True)
+        mean_lat = round(float(np.mean(latencies_ms)), 2) if latencies_ms else None
 
         log_diagnostic(
             "recording_verdict",
@@ -456,18 +506,27 @@ class VoiceDetector:
         return {
             "verdict": summary["verdict"],
             "classification": summary["classification"],
+            "ui_state": summary["ui_state"],
             "reason": summary["reason"],
             "confidence": summary["confidence"],
             "ai_probability": summary["smoothed_ai_probability"],
             "genuine_probability": summary["smoothed_genuine_probability"],
+            "window_score": summary["window_score"],
+            "smoothed_score": summary["smoothed_ai_probability"],
+            "calibrated_probability": summary["calibrated_probability"],
+            "calibration_verified": summary["calibration_verified"],
             "average_ai_probability": summary["average_ai_probability"],
             "average_genuine_probability": summary["average_genuine_probability"],
             "maximum_ai_probability": summary["peak_ai_probability"],
             "threshold": round(cfg.ai_threshold, 2),
             "windows_analyzed": len(window_results),
+            "valid_window_count": summary["valid_speech_windows"],
+            "effective_independent_windows": summary["effective_independent_windows"],
             "ai_windows": summary["ai_windows"],
             "genuine_windows": summary["genuine_windows"],
             "uncertain_windows": summary["uncertain_windows"],
+            "latency_ms": mean_lat,
+            "audio_quality": audio_quality,
             "window_results": window_results,
             "model": "DF-Arena 1B",
         }

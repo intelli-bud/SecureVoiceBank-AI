@@ -3,6 +3,47 @@
  */
 
 /**
+ * Pack a mono Float32Array into a binary WS /ws/detect frame:
+ *   Bytes 0..3  : uint32 little-endian monotonic sequence number
+ *   Bytes 4..7  : uint32 little-endian native sample rate (Hz)
+ *   Bytes 8..11 : uint32 little-endian flags (reserved = 0)
+ *   Bytes 12..  : IEEE-754 little-endian Float32 mono PCM samples
+ */
+export function packPcmWsFrame(seq, sampleRate, samples, flags = 0) {
+    const numSamples = samples.length;
+    const buffer = new ArrayBuffer(12 + numSamples * 4);
+    const view = new DataView(buffer);
+    view.setUint32(0, seq >>> 0, true);
+    view.setUint32(4, Math.round(sampleRate) >>> 0, true);
+    view.setUint32(8, flags >>> 0, true);
+
+    let offset = 12;
+    for (let i = 0; i < numSamples; i++) {
+        const s = Number.isFinite(samples[i]) ? samples[i] : 0;
+        view.setFloat32(offset, s, true);
+        offset += 4;
+    }
+    return buffer;
+}
+
+/**
+ * Create an AudioContext matched to the MediaStreamTrack's actual applied sample
+ * rate when available, preventing hidden browser-level resampling (e.g. 44.1 -> 48 kHz).
+ */
+export function createMatchedAudioContext(track) {
+    const settings = track?.getSettings?.() || {};
+    const trackRate = Number(settings.sampleRate || 0);
+    if (trackRate >= 8000 && trackRate <= 192000) {
+        try {
+            return new AudioContext({ sampleRate: trackRate });
+        } catch {
+            // Fall back to default device sample rate if browser rejects custom rate
+        }
+    }
+    return new AudioContext();
+}
+
+/**
  * Encode a mono Float32Array into an IEEE 754 32-bit float WAV Blob (format tag 3).
  * Preserves exact Float32 AudioWorklet samples bit-for-bit with zero PCM16
  * quantization loss before backend continuous resampling and DF-Arena 1B scoring.

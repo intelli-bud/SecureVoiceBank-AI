@@ -199,8 +199,15 @@ function Dashboard({ history }) {
                     );
                 }
 
+                const healthData = await response.json().catch(() => ({}));
                 if (mounted) {
-                    setBackendStatus("online");
+                    if (healthData.model_status === "UNAVAILABLE" || healthData.status === "unavailable") {
+                        setBackendStatus("unavailable");
+                    } else if (healthData.model_status === "DEGRADED" || healthData.degraded) {
+                        setBackendStatus("degraded");
+                    } else {
+                        setBackendStatus("online");
+                    }
                 }
             } catch (error) {
                 console.warn(
@@ -293,20 +300,25 @@ function Dashboard({ history }) {
                 </div>
 
                 <div
-                    className={`system-pill ${backendStatus === "offline"
-                        ? "backend-offline"
-                        : backendStatus === "checking"
-                            ? "backend-checking"
-                            : ""
-                        }`}
+                    className={`system-pill ${
+                        backendStatus === "offline" || backendStatus === "unavailable"
+                            ? "backend-offline"
+                            : backendStatus === "checking" || backendStatus === "degraded"
+                                ? "backend-checking"
+                                : ""
+                    }`}
                 >
                     <span className="status-dot" />
 
                     {backendStatus === "online"
                         ? "SYSTEM ONLINE"
-                        : backendStatus === "checking"
-                            ? "CHECKING SYSTEM"
-                            : "BACKEND OFFLINE"}
+                        : backendStatus === "degraded"
+                            ? "DEGRADED (CPU)"
+                            : backendStatus === "unavailable"
+                                ? "MODEL UNAVAILABLE"
+                                : backendStatus === "checking"
+                                    ? "CHECKING SYSTEM"
+                                    : "BACKEND OFFLINE"}
                 </div>
             </header>
 

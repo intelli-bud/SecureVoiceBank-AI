@@ -11,9 +11,10 @@ import {
     getMicrophoneProcessingInfo,
 } from "../utils/microphone";
 import {
-    float32ToFloatWavBlob,
+    createMatchedAudioContext,
     float32ToInt16Buffer,
     mungeOpusSdp,
+    packPcmWsFrame,
 } from "../utils/audioEncode";
 import pcmWorkletUrl from "../pcm-recorder-worklet.js?url";
 import {
@@ -103,6 +104,20 @@ function VoIPDetector() {
 
     const [detectionResult, setDetectionResult] = useState(null);
     const [voiceStatus, setVoiceStatus] = useState("standby");
+    const [uiState, setUiState] = useState("STANDBY");
+    const [audioQuality, setAudioQuality] = useState(null);
+    const [voiceTelemetry, setVoiceTelemetry] = useState({
+        windowScore: null,
+        smoothedScore: null,
+        calibratedProbability: null,
+        calibrationVerified: false,
+        speechDurationS: 0,
+        latencyMs: null,
+        validWindowCount: 0,
+        effectiveIndependentWindows: 0,
+        modelStatus: "READY",
+        rejectedReason: null,
+    });
     const [analysisCount, setAnalysisCount] = useState(0);
 
     // CallShield conversation analysis
@@ -120,7 +135,7 @@ function VoIPDetector() {
     const [threatTimeline, setThreatTimeline] = useState([]);
     const [callSummary, setCallSummary] = useState(null);
 
-    // Dev-only diagnostics state
+    // Diagnostics state (WebRTC getStats + AudioWorklet + DF-Arena WS + CallShield)
     const [diagnostics, setDiagnostics] = useState({
         iceState: "new",
         signalingState: "closed",
@@ -134,6 +149,19 @@ function VoIPDetector() {
         windowsSent: 0,
         windowsAnswered: 0,
         windowsSkipped: 0,
+        detectWsState: "closed",
+        gapCount: 0,
+        droppedChunks: 0,
+        modelStatus: "READY",
+        modelDevice: "—",
+        modelDtype: "—",
+        webrtcCodec: "—",
+        webrtcBitrateKbps: null,
+        webrtcJitterMs: null,
+        webrtcPacketsLost: 0,
+        webrtcConcealedSamples: 0,
+        webrtcConcealedRatioPct: 0,
+        webrtcAudioLevel: null,
         sttEngine: "standby",
         sttStatus: "standby",
         sttReconnects: 0,
@@ -143,7 +171,7 @@ function VoIPDetector() {
         lastProviderError: "none",
         browserAudioProcessing: false,
         micFallbackUsed: false,
-        liveWindowMode: "unknown",
+        liveWindowMode: "accumulate",
     });
 
     const diagRef = useRef({
@@ -153,6 +181,19 @@ function VoIPDetector() {
         windowsSkipped: 0,
         lastWorkletRms: 0,
         nonSilentFrames: 0,
+        detectWsState: "closed",
+        gapCount: 0,
+        droppedChunks: 0,
+        modelStatus: "READY",
+        modelDevice: "—",
+        modelDtype: "—",
+        webrtcCodec: "—",
+        webrtcBitrateKbps: null,
+        webrtcJitterMs: null,
+        webrtcPacketsLost: 0,
+        webrtcConcealedSamples: 0,
+        webrtcConcealedRatioPct: 0,
+        webrtcAudioLevel: null,
         sttEngine: "standby",
         sttStatus: "standby",
         sttReconnects: 0,
@@ -162,13 +203,25 @@ function VoIPDetector() {
         lastProviderError: "none",
         browserAudioProcessing: false,
         micFallbackUsed: false,
-        liveWindowMode: "unknown",
+        liveWindowMode: "accumulate",
     });
 
     const localStreamRef = useRef(null);
     const peerConnectionRef = useRef(null);
     const websocketRef = useRef(null);
     const remoteAudioRef = useRef(null);
+
+    const detectWebSocketRef = useRef(null);
+    const detectWsConfiguredRef = useRef(false);
+    const pendingDetectFramesRef = useRef([]);
+    const remoteTrackIdRef = useRef(null);
+    const statsTimerRef = useRef(null);
+    const prevInboundStatsRef = useRef({
+        bytesReceived: null,
+        timestamp: null,
+        concealedSamples: null,
+        totalSamplesReceived: null,
+    });
 
     const callShieldWebSocketRef = useRef(null);
     const callShieldConfiguredRef = useRef(false);
@@ -210,13 +263,11 @@ function VoIPDetector() {
     const diagTimerRef = useRef(null);
 
     const syncDiagnosticsSnapshot = () => {
-        if (!IS_DEV) {
-            return;
-        }
         const pc = peerConnectionRef.current;
         const ac = remoteAudioContextRef.current;
         const audioEl = remoteAudioRef.current;
         const remoteStream = remoteStreamRef.current;
+        const dWs = detectWebSocketRef.current;
 
         const remoteTrackCount = remoteStream
             ? remoteStream.getAudioTracks().filter((t) => t.readyState === "live").length
@@ -228,6 +279,9 @@ function VoIPDetector() {
             !audioEl.muted &&
             audioEl.readyState >= 2
         );
+        const wsStateMap = { 0: "connecting", 1: "open", 2: "closing", 3: "closed" };
+        const dWsState = dWs ? (wsStateMap[dWs.readyState] || "closed") : "closed";
+        diagRef.current.detectWsState = dWsState;
 
         setDiagnostics({
             iceState: pc ? pc.iceConnectionState : "closed",
@@ -242,6 +296,19 @@ function VoIPDetector() {
             windowsSent: diagRef.current.windowsSent,
             windowsAnswered: diagRef.current.windowsAnswered,
             windowsSkipped: diagRef.current.windowsSkipped,
+            detectWsState: dWsState,
+            gapCount: diagRef.current.gapCount,
+            droppedChunks: diagRef.current.droppedChunks,
+            modelStatus: diagRef.current.modelStatus,
+            modelDevice: diagRef.current.modelDevice,
+            modelDtype: diagRef.current.modelDtype,
+            webrtcCodec: diagRef.current.webrtcCodec,
+            webrtcBitrateKbps: diagRef.current.webrtcBitrateKbps,
+            webrtcJitterMs: diagRef.current.webrtcJitterMs,
+            webrtcPacketsLost: diagRef.current.webrtcPacketsLost,
+            webrtcConcealedSamples: diagRef.current.webrtcConcealedSamples,
+            webrtcConcealedRatioPct: diagRef.current.webrtcConcealedRatioPct,
+            webrtcAudioLevel: diagRef.current.webrtcAudioLevel,
             sttEngine: diagRef.current.sttEngine,
             sttStatus: diagRef.current.sttStatus,
             sttReconnects: diagRef.current.sttReconnects,
@@ -299,9 +366,39 @@ function VoIPDetector() {
             diagTimerRef.current = null;
         }
 
+        if (statsTimerRef.current) {
+            clearInterval(statsTimerRef.current);
+            statsTimerRef.current = null;
+        }
+
         // Invalidate all pending detection requests
         callSessionRef.current += 1;
         remotePipelineStartedRef.current = false;
+        remoteTrackIdRef.current = null;
+        prevInboundStatsRef.current = {
+            bytesReceived: null,
+            timestamp: null,
+            concealedSamples: null,
+            totalSamplesReceived: null,
+        };
+
+        if (detectWebSocketRef.current) {
+            const dWs = detectWebSocketRef.current;
+            detectWebSocketRef.current = null;
+            try {
+                dWs.onclose = null;
+                dWs.onerror = null;
+                dWs.onmessage = null;
+                if (dWs.readyState === WebSocket.OPEN) {
+                    dWs.send(JSON.stringify({ type: "end" }));
+                }
+                dWs.close();
+            } catch {
+                // Ignore
+            }
+        }
+        detectWsConfiguredRef.current = false;
+        pendingDetectFramesRef.current = [];
 
         if (remotePcmWorkletRef.current) {
             try {
@@ -418,6 +515,8 @@ function VoIPDetector() {
         incomingMutedRef.current = false;
         setCallDurationSeconds(0);
         setVoiceStatus("standby");
+        setUiState("STANDBY");
+        setAudioQuality(null);
         setLiveVerdict(null);
         setCollectingInfo(null);
         setMicProcessingNotice(null);
@@ -689,185 +788,472 @@ function VoIPDetector() {
         };
     };
 
-    const analyzeRemoteAudioWindow = async (blob, windowNumber, sessionId, seq = null) => {
-        try {
-            voipProcessingRef.current = true;
-
-            if (sessionId !== callSessionRef.current) {
-                return;
+    const sendVoipDetectReset = (reason = "track_reset") => {
+        const ws = detectWebSocketRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(JSON.stringify({ type: "reset", reason }));
+            } catch {
+                // Ignore
             }
+        }
+    };
 
-            if (!detectorEnabledRef.current) {
-                return;
-            }
+    const handleVoipDetectMessage = (data, sessionId) => {
+        if (sessionId !== callSessionRef.current || !data) {
+            return;
+        }
 
-            if (!voipHasScoredWindowRef.current) {
-                setVoiceStatus("analyzing");
+        if (data.type === "ready") {
+            diagRef.current.detectWsState = "open";
+            diagRef.current.modelStatus = data.model_status || "READY";
+            diagRef.current.modelDevice = data.model_health?.device || diagRef.current.modelDevice;
+            diagRef.current.modelDtype = data.model_health?.dtype || diagRef.current.modelDtype;
+            setVoiceTelemetry((prev) => ({
+                ...prev,
+                modelStatus: data.model_status || prev.modelStatus,
+                calibrationVerified: Boolean(data.calibration_verified),
+            }));
+            if (data.model_status === "UNAVAILABLE" || data.ui_state === "MODEL UNAVAILABLE") {
+                setUiState("MODEL UNAVAILABLE");
+                setVoiceStatus("unavailable");
+                setError("Voice authenticity model unavailable.");
             }
-            diagRef.current.windowsSent += 1;
             syncDiagnosticsSnapshot();
+            return;
+        }
 
-            const formData = new FormData();
-            formData.append("file", blob, `voip_window_${windowNumber}.wav`);
-            formData.append("source", "voip");
-            if (voipLiveSessionIdRef.current) {
-                formData.append("session_id", voipLiveSessionIdRef.current);
-            }
-            if (typeof seq === "number") {
-                formData.append("seq", String(seq));
-            }
-
-            const response = await fetch(getApiUrl("/api/live-detect"), {
-                method: "POST",
-                body: formData,
-            });
-
-            if (!response.ok) {
-                let errDetail = `Detection server returned ${response.status}`;
-                try {
-                    const errJson = await response.json();
-                    if (errJson.detail) errDetail = errJson.detail;
-                } catch {
-                    // Ignore
-                }
-                throw new Error(errDetail);
-            }
-
-            const data = await response.json();
-
-            if (sessionId !== callSessionRef.current) {
-                return;
-            }
-
-            if (data.mode) {
-                diagRef.current.liveWindowMode = data.mode;
-            }
-            diagRef.current.windowsAnswered += 1;
-            syncDiagnosticsSnapshot();
-
+        if (data.type === "final") {
             if (data.session_summary) {
                 voipLatestSummaryRef.current = data.session_summary;
             }
+            return;
+        }
 
-            if (data.state === "collecting") {
-                voipCollectingCountRef.current += 1;
-                setCollectingInfo({
-                    collected: Number(data.speech_seconds_collected || 0),
-                    required: Number(data.speech_seconds_required || 4.04),
-                    provisional: null,
-                });
-                if (!voipHasScoredWindowRef.current) {
-                    setVoiceStatus("collecting");
-                }
-                return;
+        if (data.type === "stats_ack" || data.type === "reset_ack" || data.type === "pong") {
+            return;
+        }
+
+        if (data.type === "error") {
+            setUiState("MODEL UNAVAILABLE");
+            setVoiceStatus("unavailable");
+            setError(`Voice analysis unavailable: ${data.message || "stream error"}`);
+            syncDiagnosticsSnapshot();
+            return;
+        }
+
+        if (data.type !== "update") {
+            return;
+        }
+
+        voipProcessingRef.current = false;
+        if (data.mode) {
+            diagRef.current.liveWindowMode = data.mode;
+        }
+        diagRef.current.windowsAnswered += 1;
+        if (data.diagnostics) {
+            diagRef.current.gapCount = data.diagnostics.gap_count ?? diagRef.current.gapCount;
+            diagRef.current.droppedChunks = data.diagnostics.dropped_chunks ?? diagRef.current.droppedChunks;
+            diagRef.current.modelStatus = data.diagnostics.model_status || diagRef.current.modelStatus;
+            diagRef.current.modelDevice = data.diagnostics.model_device || diagRef.current.modelDevice;
+            diagRef.current.modelDtype = data.diagnostics.model_dtype || diagRef.current.modelDtype;
+        }
+        if (data.audio_quality) {
+            setAudioQuality(data.audio_quality);
+        }
+        if (data.session_summary) {
+            voipLatestSummaryRef.current = data.session_summary;
+        }
+
+        setVoiceTelemetry((prev) => ({
+            ...prev,
+            modelStatus: data.model_status || prev.modelStatus,
+            speechDurationS:
+                typeof data.speech_duration_s === "number"
+                    ? data.speech_duration_s
+                    : prev.speechDurationS,
+            latencyMs:
+                typeof data.latency_ms === "number" ? data.latency_ms : prev.latencyMs,
+            validWindowCount:
+                typeof data.valid_window_count === "number"
+                    ? data.valid_window_count
+                    : prev.validWindowCount,
+            effectiveIndependentWindows:
+                typeof data.effective_independent_windows === "number"
+                    ? data.effective_independent_windows
+                    : prev.effectiveIndependentWindows,
+            calibrationVerified:
+                typeof data.calibration_verified === "boolean"
+                    ? data.calibration_verified
+                    : prev.calibrationVerified,
+            rejectedReason: data.rejected_reason || null,
+        }));
+
+        // Explicit MODEL UNAVAILABLE — NEVER display as genuine
+        if (data.state === "model_unavailable" || data.ui_state === "MODEL UNAVAILABLE") {
+            setUiState("MODEL UNAVAILABLE");
+            setVoiceStatus("unavailable");
+            setDetectionResult(null);
+            setLiveVerdict(null);
+            setError(`Voice analysis unavailable: ${data.error || data.message || "model offline"}`);
+            syncDiagnosticsSnapshot();
+            return;
+        }
+
+        if (data.state === "duplicate" || data.state === "busy_buffered") {
+            syncDiagnosticsSnapshot();
+            return;
+        }
+
+        if (data.state === "collecting") {
+            voipCollectingCountRef.current += 1;
+            setCollectingInfo({
+                collected: Number(data.speech_seconds_collected || 0),
+                required: Number(data.speech_seconds_required || 4.04),
+                provisional: null,
+            });
+            if (!voipHasScoredWindowRef.current) {
+                setVoiceStatus("collecting");
+                setUiState("COLLECTING SPEECH");
             }
+            syncDiagnosticsSnapshot();
+            return;
+        }
 
-            if (data.speech_detected === false) {
-                setCollectingInfo(null);
-                if (!voipHasScoredWindowRef.current) {
-                    setDetectionResult(null);
-                    setLiveVerdict(null);
-                    setVoiceStatus("silence");
-                } else {
-                    // Keep the established smoothed voice verdict visible across natural turn-taking pauses
-                    setVoiceStatus("pause");
-                }
-                return;
+        if (data.state === "low_quality") {
+            voipLowConfidenceCountRef.current += 1;
+            setCollectingInfo(null);
+            setVoiceStatus("low_quality");
+            setUiState("LOW AUDIO QUALITY");
+            syncDiagnosticsSnapshot();
+            return;
+        }
+
+        if (data.speech_detected === false || data.state === "no_speech") {
+            setCollectingInfo(null);
+            if (!voipHasScoredWindowRef.current) {
+                setDetectionResult(null);
+                setLiveVerdict(null);
+                setVoiceStatus("silence");
+                setUiState("NO SPEECH DETECTED");
+            } else {
+                setVoiceStatus("pause");
             }
+            syncDiagnosticsSnapshot();
+            return;
+        }
 
-            if (data.detection) {
-                setCollectingInfo(null);
-                const result = data.detection;
-                const lv = data.live_verdict || null;
+        if (data.detection) {
+            setCollectingInfo(null);
+            const result = data.detection;
+            const lv = data.live_verdict || null;
 
-                if (lv?.low_confidence) {
-                    voipLowConfidenceCountRef.current += 1;
-                    return;
-                }
-
-                const batchWindows = Array.isArray(result.window_results) && result.window_results.length > 0
+            const batchWindows =
+                Array.isArray(result.window_results) && result.window_results.length > 0
                     ? result.window_results
                     : [
                         {
                             verdict: lv?.window_verdict || result.verdict,
-                            ai_probability: Number(result.window_ai_probability ?? result.ai_probability) || 0,
+                            ai_probability: Number(data.window_score ?? result.window_ai_probability ?? result.ai_probability) || 0,
                             genuine_probability: Number(result.window_genuine_probability ?? result.genuine_probability) || 0,
-                            smoothed_ai_probability: Number(lv?.smoothed_ai_probability ?? result.ai_probability) || 0,
+                            smoothed_ai_probability: Number(data.smoothed_score ?? lv?.smoothed_ai_probability ?? result.ai_probability) || 0,
                         },
                     ];
 
-                for (const win of batchWindows) {
-                    const wVerdict = win.verdict || lv?.window_verdict || result.verdict;
-                    const wAi = Number(win.ai_probability) || 0;
-                    const wSmoothed = Number(win.smoothed_ai_probability ?? lv?.smoothed_ai_probability ?? wAi) || 0;
-                    voipSessionResultsRef.current.push({
-                        verdict: wVerdict,
-                        rawVerdict: result.verdict,
-                        confidence: Number(lv?.confidence ?? result.confidence) || 0,
-                        aiProbability: wAi,
-                        aiProbabilityAverage: wSmoothed,
-                        genuineProbability: Number((100 - wSmoothed).toFixed(2)),
-                        model: result.model || "DF-Arena 1B",
-                    });
-                }
+            for (const win of batchWindows) {
+                const wVerdict = win.verdict || lv?.window_verdict || result.verdict;
+                const wAi = Number(win.ai_probability) || 0;
+                const wSmoothed = Number(win.smoothed_ai_probability ?? lv?.smoothed_ai_probability ?? wAi) || 0;
+                voipSessionResultsRef.current.push({
+                    verdict: wVerdict,
+                    rawVerdict: result.verdict,
+                    confidence: Number(lv?.confidence ?? result.confidence) || 0,
+                    aiProbability: wAi,
+                    aiProbabilityAverage: wSmoothed,
+                    genuineProbability: Number((100 - wSmoothed).toFixed(2)),
+                    model: result.model || "DF-Arena 1B",
+                });
+            }
 
-                voipHasScoredWindowRef.current = true;
-                setDetectionResult(result);
-                setLiveVerdict(lv);
-                setVoiceStatus("speech");
-                setAnalysisCount(
-                    Number(result.total_valid_windows) || voipSessionResultsRef.current.length
-                );
-            }
-        } catch (err) {
-            console.error("VoIP audio analysis failed:", err);
-            if (sessionId === callSessionRef.current) {
-                setError(`Voice analysis unavailable: ${err.message}`);
-                setVoiceStatus("standby");
-            }
-        } finally {
-            voipProcessingRef.current = false;
+            voipHasScoredWindowRef.current = true;
+            setDetectionResult(result);
+            setLiveVerdict(lv);
+            setVoiceStatus("speech");
+            const nextUi =
+                data.ui_state ||
+                lv?.ui_state ||
+                (result.verdict === "AI"
+                    ? "AI / SYNTHETIC VOICE DETECTED"
+                    : result.verdict === "GENUINE"
+                        ? "GENUINE VOICE"
+                        : "UNCERTAIN");
+            setUiState(nextUi);
+            setVoiceTelemetry((prev) => ({
+                ...prev,
+                windowScore:
+                    typeof data.window_score === "number"
+                        ? data.window_score
+                        : Number(result.window_ai_probability ?? result.ai_probability),
+                smoothedScore:
+                    typeof data.smoothed_score === "number"
+                        ? data.smoothed_score
+                        : Number(lv?.smoothed_ai_probability ?? result.ai_probability),
+                calibratedProbability:
+                    data.calibration_verified && typeof data.calibrated_probability === "number"
+                        ? data.calibrated_probability
+                        : null,
+            }));
+            setAnalysisCount(
+                Number(data.valid_window_count ?? result.total_valid_windows) ||
+                    voipSessionResultsRef.current.length
+            );
+            syncDiagnosticsSnapshot();
         }
     };
 
-    const processRemoteAnalysisQueue = async () => {
-        if (remoteProcessingRef.current) {
-            return;
+    const connectVoipDetectWebSocket = (sessionId, voipSid, sampleRate, remoteTrackSettings = {}) => {
+        if (
+            detectWebSocketRef.current &&
+            (detectWebSocketRef.current.readyState === WebSocket.OPEN ||
+                detectWebSocketRef.current.readyState === WebSocket.CONNECTING)
+        ) {
+            return detectWebSocketRef.current;
         }
 
-        remoteProcessingRef.current = true;
-        try {
-            while (remoteAnalysisQueueRef.current.length > 0) {
-                const item = remoteAnalysisQueueRef.current.shift();
-                if (!item) {
-                    continue;
-                }
-                await analyzeRemoteAudioWindow(item.blob, item.windowNumber, item.sessionId, item.seq);
+        const ws = new WebSocket(
+            getWsUrl(`/ws/detect?session_id=${encodeURIComponent(voipSid)}&source=voip`)
+        );
+        ws.binaryType = "arraybuffer";
+        detectWebSocketRef.current = ws;
+        detectWsConfiguredRef.current = false;
+        diagRef.current.detectWsState = "connecting";
+        syncDiagnosticsSnapshot();
+
+        ws.onopen = () => {
+            if (sessionId !== callSessionRef.current) {
+                ws.close();
+                return;
             }
-        } finally {
-            remoteProcessingRef.current = false;
+            ws.send(
+                JSON.stringify({
+                    type: "config",
+                    session_id: voipSid,
+                    source: "voip",
+                    sample_rate: sampleRate,
+                    track_settings: remoteTrackSettings,
+                    browser_processing: false,
+                })
+            );
+            detectWsConfiguredRef.current = true;
+            diagRef.current.detectWsState = "open";
+            while (pendingDetectFramesRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+                const buf = pendingDetectFramesRef.current.shift();
+                ws.send(buf);
+                diagRef.current.windowsSent += 1;
+            }
+            syncDiagnosticsSnapshot();
+        };
+
+        ws.onmessage = (event) => {
+            if (sessionId !== callSessionRef.current) {
+                return;
+            }
+            try {
+                const parsed = JSON.parse(event.data);
+                handleVoipDetectMessage(parsed, sessionId);
+            } catch (err) {
+                console.error("Invalid /ws/detect message:", err);
+            }
+        };
+
+        ws.onerror = () => {
+            if (sessionId !== callSessionRef.current || endingCallRef.current) {
+                return;
+            }
+            diagRef.current.detectWsState = "error";
+            setUiState("MODEL UNAVAILABLE");
+            setVoiceStatus("unavailable");
+            setError("Voice detection WebSocket connection failed.");
+            syncDiagnosticsSnapshot();
+        };
+
+        ws.onclose = () => {
+            detectWsConfiguredRef.current = false;
+            if (detectWebSocketRef.current === ws) {
+                detectWebSocketRef.current = null;
+            }
+            diagRef.current.detectWsState = "closed";
+            if (sessionId === callSessionRef.current && !endingCallRef.current && detectorEnabledRef.current) {
+                setUiState("MODEL UNAVAILABLE");
+                setVoiceStatus("unavailable");
+            }
+            syncDiagnosticsSnapshot();
+        };
+
+        return ws;
+    };
+
+    const startWebRtcStatsPolling = (peerConnection, sessionId) => {
+        if (statsTimerRef.current) {
+            clearInterval(statsTimerRef.current);
+            statsTimerRef.current = null;
+        }
+        statsTimerRef.current = setInterval(async () => {
+            if (sessionId !== callSessionRef.current || !peerConnection || peerConnection.connectionState === "closed") {
+                return;
+            }
+            try {
+                const report = await peerConnection.getStats();
+                let inboundAudio = null;
+                const codecsById = new Map();
+                report.forEach((stat) => {
+                    if (stat.type === "codec") {
+                        codecsById.set(stat.id, stat);
+                    } else if (stat.type === "inbound-rtp" && (stat.kind === "audio" || stat.mediaType === "audio")) {
+                        inboundAudio = stat;
+                    }
+                });
+                if (!inboundAudio) {
+                    return;
+                }
+
+                const codecStat = inboundAudio.codecId ? codecsById.get(inboundAudio.codecId) : null;
+                const codecName = codecStat?.mimeType || diagRef.current.webrtcCodec || "audio/opus";
+                const prev = prevInboundStatsRef.current;
+
+                let bitrateKbps = diagRef.current.webrtcBitrateKbps;
+                if (
+                    prev.bytesReceived != null &&
+                    prev.timestamp != null &&
+                    inboundAudio.timestamp > prev.timestamp &&
+                    inboundAudio.bytesReceived >= prev.bytesReceived
+                ) {
+                    const dtSec = (inboundAudio.timestamp - prev.timestamp) / 1000.0;
+                    if (dtSec > 0.05) {
+                        bitrateKbps = Number(
+                            (((inboundAudio.bytesReceived - prev.bytesReceived) * 8.0) / dtSec / 1000.0).toFixed(1)
+                        );
+                    }
+                }
+
+                let concealedRatio = 0;
+                const curConcealed = Number(inboundAudio.concealedSamples || 0);
+                const curTotalSamples = Number(inboundAudio.totalSamplesReceived || 0);
+                if (
+                    prev.concealedSamples != null &&
+                    prev.totalSamplesReceived != null &&
+                    curTotalSamples > prev.totalSamplesReceived
+                ) {
+                    const dC = Math.max(0, curConcealed - prev.concealedSamples);
+                    const dT = curTotalSamples - prev.totalSamplesReceived;
+                    concealedRatio = Math.min(1.0, dC / dT);
+                }
+
+                prevInboundStatsRef.current = {
+                    bytesReceived: inboundAudio.bytesReceived,
+                    timestamp: inboundAudio.timestamp,
+                    concealedSamples: curConcealed,
+                    totalSamplesReceived: curTotalSamples,
+                };
+
+                const jitterMs =
+                    typeof inboundAudio.jitter === "number"
+                        ? Number((inboundAudio.jitter * 1000.0).toFixed(2))
+                        : null;
+                const packetsLost = Number(inboundAudio.packetsLost || 0);
+                const audioLevel =
+                    typeof inboundAudio.audioLevel === "number"
+                        ? Number(inboundAudio.audioLevel.toFixed(4))
+                        : null;
+
+                diagRef.current.webrtcCodec = codecName;
+                diagRef.current.webrtcBitrateKbps = bitrateKbps;
+                diagRef.current.webrtcJitterMs = jitterMs;
+                diagRef.current.webrtcPacketsLost = packetsLost;
+                diagRef.current.webrtcConcealedSamples = curConcealed;
+                diagRef.current.webrtcConcealedRatioPct = Number((concealedRatio * 100.0).toFixed(2));
+                diagRef.current.webrtcAudioLevel = audioLevel;
+
+                const dWs = detectWebSocketRef.current;
+                if (dWs && dWs.readyState === WebSocket.OPEN) {
+                    dWs.send(
+                        JSON.stringify({
+                            type: "stats",
+                            codec: codecName,
+                            bitrate_kbps: bitrateKbps,
+                            jitter_ms: jitterMs,
+                            packets_lost: packetsLost,
+                            concealed_samples: curConcealed,
+                            total_samples_received: curTotalSamples,
+                            concealed_ratio: Number(concealedRatio.toFixed(4)),
+                            audio_level: audioLevel,
+                        })
+                    );
+                }
+                syncDiagnosticsSnapshot();
+            } catch {
+                // Ignore transient getStats errors during teardown
+            }
+        }, 1000);
+    };
+
+    const teardownRemoteAudioPipeline = () => {
+        remotePipelineStartedRef.current = false;
+        if (remotePcmWorkletRef.current) {
+            try {
+                remotePcmWorkletRef.current.port.postMessage("reset");
+                remotePcmWorkletRef.current.disconnect();
+            } catch {}
+            remotePcmWorkletRef.current = null;
+        }
+        if (remoteAudioSourceRef.current) {
+            try { remoteAudioSourceRef.current.disconnect(); } catch {}
+            remoteAudioSourceRef.current = null;
+        }
+        if (remoteSilentGainRef.current) {
+            try { remoteSilentGainRef.current.disconnect(); } catch {}
+            remoteSilentGainRef.current = null;
+        }
+        if (remoteAudioContextRef.current) {
+            const ac = remoteAudioContextRef.current;
+            remoteAudioContextRef.current = null;
+            ac.close().catch(() => {});
         }
     };
 
-    const startRemotePCMRecording = async (stream, sessionId) => {
-        if (!stream || remotePipelineStartedRef.current) {
+    const startRemotePCMRecording = async (stream, sessionId, remoteTrack = null) => {
+        if (!stream) {
             return;
         }
-
-        if (!stream.getAudioTracks().length) {
+        const tracks = stream.getAudioTracks();
+        if (!tracks.length) {
             console.error("Remote stream has no audio tracks.");
             return;
         }
+        const activeTrack = remoteTrack || tracks[0];
+
+        // If a track replacement occurred, tear down the old remote audio graph cleanly!
+        if (remotePipelineStartedRef.current) {
+            if (remoteTrackIdRef.current === activeTrack.id) {
+                return;
+            }
+            teardownRemoteAudioPipeline();
+            sendVoipDetectReset("track_replaced");
+        }
 
         remotePipelineStartedRef.current = true;
-        voipLiveSessionIdRef.current = generateVoipLiveSessionId();
-        voipCollectingCountRef.current = 0;
-        voipLowConfidenceCountRef.current = 0;
-        voipLatestSummaryRef.current = null;
-        voipHasScoredWindowRef.current = false;
+        remoteTrackIdRef.current = activeTrack.id;
+
+        if (!voipLiveSessionIdRef.current) {
+            voipLiveSessionIdRef.current = generateVoipLiveSessionId();
+            voipCollectingCountRef.current = 0;
+            voipLowConfidenceCountRef.current = 0;
+            voipLatestSummaryRef.current = null;
+            voipHasScoredWindowRef.current = false;
+        }
 
         try {
-            const audioContext = new AudioContext();
+            const audioContext = createMatchedAudioContext(activeTrack);
             remoteAudioContextRef.current = audioContext;
 
             if (audioContext.state === "suspended") {
@@ -878,6 +1264,17 @@ function VoIPDetector() {
                 audioContext.close().catch(() => {});
                 return;
             }
+
+            const remoteTrackSettings = activeTrack?.getSettings?.() || {};
+            console.log("SecureVoiceBank REMOTE TRACK SETTINGS:", remoteTrackSettings, "AudioContext:", audioContext.sampleRate);
+
+            // Open ONE dedicated /ws/detect WebSocket for this (session, voip)
+            connectVoipDetectWebSocket(
+                sessionId,
+                voipLiveSessionIdRef.current,
+                audioContext.sampleRate,
+                remoteTrackSettings
+            );
 
             // Send CallShield config now that we know the true AudioContext sampleRate
             const csWs = callShieldWebSocketRef.current;
@@ -902,7 +1299,9 @@ function VoIPDetector() {
                 return;
             }
 
-            const source = audioContext.createMediaStreamSource(stream);
+            // Strictly tap ONLY the isolated remote incoming MediaStreamTrack!
+            const isolatedRemoteStream = new MediaStream([activeTrack]);
+            const source = audioContext.createMediaStreamSource(isolatedRemoteStream);
             remoteAudioSourceRef.current = source;
 
             const worklet = new AudioWorkletNode(audioContext, "pcm-recorder-processor");
@@ -935,7 +1334,7 @@ function VoIPDetector() {
                     diagRef.current.nonSilentFrames += 1;
                 }
 
-                // 1. Stream ~200ms PCM frames to CallShield STT (no double resampling)
+                // 1. Stream ~200ms Int16 PCM frames to CallShield STT (separate WS)
                 if (msgType === "stream") {
                     if (hasPrivacyConsentRef.current && callShieldEnabledRef.current) {
                         const callShieldWebSocket = callShieldWebSocketRef.current;
@@ -952,7 +1351,6 @@ function VoIPDetector() {
                                 );
                                 callShieldConfiguredRef.current = true;
                             }
-                            // Backpressure guard: drop oldest STT frame if socket buffer exceeds 256 KB
                             if (callShieldWebSocket.bufferedAmount < 262144) {
                                 const pcmBuffer = float32ToInt16Buffer(samples);
                                 callShieldWebSocket.send(pcmBuffer);
@@ -962,38 +1360,44 @@ function VoIPDetector() {
                     return;
                 }
 
-                // 2. Continuous 2-second lossless Float32 PCM chunks for DF-Arena 1B
+                // 2. Continuous 1.0-second Float32 PCM chunks with seq over /ws/detect
                 if (msgType !== "audio") {
                     return;
                 }
 
                 diagRef.current.windowsProduced += 1;
-                syncDiagnosticsSnapshot();
 
                 if (!detectorEnabledRef.current) {
+                    syncDiagnosticsSnapshot();
                     return;
                 }
 
-                const blob = float32ToFloatWavBlob(samples, sampleRate);
-                const windowNumber = remoteWindowNumberRef.current;
-                const seq = typeof event.data?.seq === "number" ? event.data.seq : windowNumber;
+                const seq = remoteWindowNumberRef.current;
                 remoteWindowNumberRef.current += 1;
+                const frameBuffer = packPcmWsFrame(seq, sampleRate, samples, 0);
+                const dWs = detectWebSocketRef.current;
 
-                // Bound queue to prevent unbounded lag; backend detects seq gap cleanly
-                if (remoteAnalysisQueueRef.current.length >= 3) {
-                    remoteAnalysisQueueRef.current.shift();
-                    diagRef.current.windowsSkipped += 1;
-                    syncDiagnosticsSnapshot();
+                if (dWs && dWs.readyState === WebSocket.OPEN && detectWsConfiguredRef.current) {
+                    if (dWs.bufferedAmount > 1024 * 1024) {
+                        diagRef.current.windowsSkipped += 1;
+                        syncDiagnosticsSnapshot();
+                        return;
+                    }
+                    voipProcessingRef.current = true;
+                    if (!voipHasScoredWindowRef.current) {
+                        setVoiceStatus("analyzing");
+                    }
+                    dWs.send(frameBuffer);
+                    diagRef.current.windowsSent += 1;
+                } else if (dWs && dWs.readyState === WebSocket.CONNECTING) {
+                    if (pendingDetectFramesRef.current.length >= 4) {
+                        pendingDetectFramesRef.current.shift();
+                        diagRef.current.windowsSkipped += 1;
+                    }
+                    pendingDetectFramesRef.current.push(frameBuffer);
                 }
 
-                remoteAnalysisQueueRef.current.push({
-                    blob,
-                    windowNumber,
-                    seq,
-                    sessionId,
-                });
-
-                processRemoteAnalysisQueue();
+                syncDiagnosticsSnapshot();
             };
 
             worklet.port.onmessageerror = (err) => {
@@ -1008,6 +1412,8 @@ function VoIPDetector() {
         } catch (err) {
             remotePipelineStartedRef.current = false;
             console.error("Failed to start remote PCM analysis:", err);
+            setUiState("MODEL UNAVAILABLE");
+            setVoiceStatus("unavailable");
             setError(`Remote audio analysis failed: ${err.message}`);
         }
     };
@@ -1065,7 +1471,26 @@ function VoIPDetector() {
                 return;
             }
 
-            const remoteStream = event.streams[0] || new MediaStream([event.track]);
+            const remoteTrack = event.track;
+            // Reset backend rolling audio buffers on remote track mute/unmute/ended so
+            // pre-mute and post-unmute audio are never spliced across a discontinuity!
+            remoteTrack.onmute = () => {
+                if (sessionId === callSessionRef.current) {
+                    sendVoipDetectReset("remote_track_muted");
+                }
+            };
+            remoteTrack.onunmute = () => {
+                if (sessionId === callSessionRef.current) {
+                    sendVoipDetectReset("remote_track_unmuted");
+                }
+            };
+            remoteTrack.onended = () => {
+                if (sessionId === callSessionRef.current) {
+                    sendVoipDetectReset("remote_track_ended");
+                }
+            };
+
+            const remoteStream = event.streams[0] || new MediaStream([remoteTrack]);
             remoteStreamRef.current = remoteStream;
 
             // Attach remote audio to an active playing <audio> element (required by Chrome so WebRTC audio decodes non-silent PCM)
@@ -1082,7 +1507,8 @@ function VoIPDetector() {
                 connectCallShield(sessionId);
             }
 
-            startRemotePCMRecording(remoteStream, sessionId);
+            startWebRtcStatsPolling(peerConnection, sessionId);
+            startRemotePCMRecording(remoteStream, sessionId, remoteTrack);
             syncDiagnosticsSnapshot();
         };
 
@@ -1211,6 +1637,20 @@ function VoIPDetector() {
         // Clear results from the previous call.
         setDetectionResult(null);
         setVoiceStatus("standby");
+        setUiState("STANDBY");
+        setAudioQuality(null);
+        setVoiceTelemetry({
+            windowScore: null,
+            smoothedScore: null,
+            calibratedProbability: null,
+            calibrationVerified: false,
+            speechDurationS: 0,
+            latencyMs: null,
+            validWindowCount: 0,
+            effectiveIndependentWindows: 0,
+            modelStatus: "READY",
+            rejectedReason: null,
+        });
         setAnalysisCount(0);
 
         setCallShieldTranscript("");
@@ -1238,6 +1678,19 @@ function VoIPDetector() {
             windowsSkipped: 0,
             lastWorkletRms: 0,
             nonSilentFrames: 0,
+            detectWsState: "closed",
+            gapCount: 0,
+            droppedChunks: 0,
+            modelStatus: "READY",
+            modelDevice: "—",
+            modelDtype: "—",
+            webrtcCodec: "—",
+            webrtcBitrateKbps: null,
+            webrtcJitterMs: null,
+            webrtcPacketsLost: 0,
+            webrtcConcealedSamples: 0,
+            webrtcConcealedRatioPct: 0,
+            webrtcAudioLevel: null,
             sttEngine: hasPrivacyConsentRef.current ? "connecting" : "disabled",
             sttStatus: hasPrivacyConsentRef.current ? "connecting" : "disabled",
             sttReconnects: 0,
@@ -1245,6 +1698,9 @@ function VoIPDetector() {
             aiProvider: "—",
             lastProviderLatencyMs: null,
             lastProviderError: "none",
+            browserAudioProcessing: false,
+            micFallbackUsed: false,
+            liveWindowMode: "accumulate",
         };
 
         const sessionId = callSessionRef.current + 1;
@@ -1792,9 +2248,13 @@ function VoIPDetector() {
 
         if (!nextEnabled) {
             remoteAnalysisQueueRef.current = [];
+            pendingDetectFramesRef.current = [];
             setVoiceStatus("standby");
+            setUiState("STANDBY");
         } else {
-            setVoiceStatus("standby");
+            sendVoipDetectReset("detector_resumed");
+            setVoiceStatus("collecting");
+            setUiState("COLLECTING SPEECH");
         }
     };
 
@@ -1830,6 +2290,7 @@ function VoIPDetector() {
                 iceState: peerConnectionRef.current?.iceConnectionState || "none",
                 signalingState: peerConnectionRef.current?.signalingState || "none",
                 wsState: websocketRef.current?.readyState ?? -1,
+                detectWsState: detectWebSocketRef.current?.readyState ?? -1,
                 csWsState: callShieldWebSocketRef.current?.readyState ?? -1,
                 acState: remoteAudioContextRef.current?.state || "closed",
                 acSampleRate: remoteAudioContextRef.current?.sampleRate || 0,
@@ -1840,6 +2301,9 @@ function VoIPDetector() {
                 remoteAudioReadyState: remoteAudioRef.current ? remoteAudioRef.current.readyState : 0,
                 transcriptFinal: callShieldTranscriptRef.current,
                 analysis: callShieldAnalysisRef.current,
+                uiState,
+                audioQuality,
+                voiceTelemetry,
                 liveVerdict,
                 collectingInfo,
                 micProcessingNotice,
@@ -1849,7 +2313,7 @@ function VoIPDetector() {
         return () => {
             delete window.__svbVoipDebug;
         };
-    }, [isConnected, isConnecting, connectionState, activeRoomId, liveVerdict, collectingInfo, micProcessingNotice]);
+    }, [isConnected, isConnecting, connectionState, activeRoomId, uiState, audioQuality, voiceTelemetry, liveVerdict, collectingInfo, micProcessingNotice]);
 
     useEffect(() => {
         const handleBeforeUnload = () => {
@@ -2180,13 +2644,42 @@ function VoIPDetector() {
                     </div>
                 </div>
 
-                {voiceStatus === "analyzing" && (
+                {voiceStatus === "unavailable" && (
+                    <div className="voip-detection-result voip-result-ai" data-testid="voip-model-unavailable">
+                        <div className="voip-result-header">
+                            <div className="voip-result-label">SecureVoiceBank DETECTION</div>
+                        </div>
+                        <div className="voip-result-title" data-testid="voip-ui-state">
+                            MODEL UNAVAILABLE
+                        </div>
+                        <div className="voip-result-subtitle">
+                            DF-Arena 1B inference is unavailable; incoming voice cannot be verified as genuine.
+                        </div>
+                    </div>
+                )}
+
+                {voiceStatus === "low_quality" && (
+                    <div className="voip-detection-result voip-result-uncertain" data-testid="voip-low-quality-status">
+                        <div className="voip-result-header">
+                            <div className="voip-result-label">SecureVoiceBank DETECTION</div>
+                        </div>
+                        <div className="voip-result-title" data-testid="voip-ui-state">
+                            LOW AUDIO QUALITY
+                        </div>
+                        <div className="voip-result-subtitle">
+                            Scoring paused for degraded audio ({voiceTelemetry.rejectedReason || "noise / clipping / WebRTC packet loss"}).
+                            {audioQuality && ` RMS ${audioQuality.rms_dbfs} dBFS · SNR ${audioQuality.estimated_snr_db} dB · PLC ${diagnostics.webrtcConcealedRatioPct}%`}
+                        </div>
+                    </div>
+                )}
+
+                {voiceStatus === "analyzing" && !detectionResult && (
                     <div className="voip-analysis-status">ANALYZING RECEIVED VOICE...</div>
                 )}
 
                 {voiceStatus === "collecting" && !detectionResult && (
                     <div className="voip-analysis-collecting" data-testid="voip-collecting-status">
-                        Collecting speech... {(collectingInfo?.collected || 0).toFixed(1)} / 4.0 s
+                        COLLECTING SPEECH... {(collectingInfo?.collected || 0).toFixed(1)} / 4.0 s
                     </div>
                 )}
 
@@ -2195,15 +2688,23 @@ function VoIPDetector() {
                 )}
 
                 {voiceStatus === "silence" && !detectionResult && (
-                    <div className="voip-analysis-silence">SILENCE / NO SPEECH DETECTED</div>
+                    <div className="voip-analysis-silence" data-testid="voip-no-speech-status">
+                        NO SPEECH DETECTED
+                    </div>
                 )}
 
-                {detectionResult && (() => {
+                {detectionResult && voiceStatus !== "unavailable" && voiceStatus !== "low_quality" && (() => {
                     const shownVerdict = liveVerdict?.verdict || detectionResult.verdict;
                     const shownAi = Number(
-                        liveVerdict?.smoothed_ai_probability ??
+                        voiceTelemetry.smoothedScore ??
+                            liveVerdict?.smoothed_ai_probability ??
                             detectionResult.ai_probability ??
                             0
+                    );
+                    const shownWinAi = Number(
+                        voiceTelemetry.windowScore ??
+                            detectionResult.window_ai_probability ??
+                            shownAi
                     );
                     const shownConfidence = Number(
                         liveVerdict?.confidence ??
@@ -2216,13 +2717,22 @@ function VoIPDetector() {
                             : shownVerdict === "UNCERTAIN"
                                 ? "voip-result-uncertain"
                                 : "voip-result-genuine";
+                    const titleText =
+                        shownVerdict === "AI"
+                            ? "AI / SYNTHETIC VOICE DETECTED"
+                            : shownVerdict === "UNCERTAIN"
+                                ? "UNCERTAIN"
+                                : "GENUINE VOICE";
                     return (
                         <div
                             className={`voip-detection-result ${resultClass}`}
                             data-testid="voip-detection-result"
                         >
                             <div className="voip-result-header">
-                                <div className="voip-result-label">SecureVoiceBank DETECTION</div>
+                                <div className="voip-result-label">
+                                    SecureVoiceBank ACOUSTIC AUTHENTICITY
+                                    {voiceTelemetry.modelStatus === "DEGRADED" ? " (DEGRADED CPU)" : ""}
+                                </div>
 
                                 <button
                                     type="button"
@@ -2231,6 +2741,7 @@ function VoIPDetector() {
                                         setDetectionResult(null);
                                         setLiveVerdict(null);
                                         setVoiceStatus("standby");
+                                        setUiState("STANDBY");
                                         setAnalysisCount(0);
                                     }}
                                     aria-label="Close voice detection analysis"
@@ -2239,12 +2750,8 @@ function VoIPDetector() {
                                 </button>
                             </div>
 
-                            <div className="voip-result-title">
-                                {shownVerdict === "AI"
-                                    ? "AI / SPOOF VOICE"
-                                    : shownVerdict === "UNCERTAIN"
-                                        ? "UNCERTAIN — BORDERLINE SCORE"
-                                        : "GENUINE HUMAN VOICE"}
+                            <div className="voip-result-title" data-testid="voip-ui-state">
+                                {titleText}
                             </div>
 
                             {isConfidenceVisible() && (
@@ -2256,9 +2763,19 @@ function VoIPDetector() {
                                     </div>
 
                                     <div className="voip-result-subtitle" data-testid="voip-window-count">
-                                        {liveVerdict?.windows_in_median > 1
-                                            ? `Smoothed (${liveVerdict.windows_in_median}-win median: ${shownAi.toFixed(1)}% AI) • Window #${analysisCount}`
-                                            : `Aggregated confidence • Window #${analysisCount}`}
+                                        Window: {shownWinAi.toFixed(1)}% · Smoothed: {shownAi.toFixed(1)}%
+                                        {voiceTelemetry.calibrationVerified && voiceTelemetry.calibratedProbability != null
+                                            ? ` · Calibrated P(AI): ${voiceTelemetry.calibratedProbability.toFixed(1)}%`
+                                            : ""}
+                                        {` · Valid windows: ${analysisCount} (N_eff ${voiceTelemetry.effectiveIndependentWindows.toFixed(1)})`}
+                                    </div>
+
+                                    <div className="voip-result-subtitle" style={{ marginTop: "4px", opacity: 0.85 }}>
+                                        Speech: {voiceTelemetry.speechDurationS.toFixed(1)} s
+                                        {voiceTelemetry.latencyMs != null ? ` · Latency: ${voiceTelemetry.latencyMs.toFixed(0)} ms` : ""}
+                                        {audioQuality
+                                            ? ` · Quality: ${audioQuality.status} (${audioQuality.rms_dbfs} dBFS, SNR ${audioQuality.estimated_snr_db} dB, VAD ${Math.round((audioQuality.speech_ratio || 0) * 100)}%)`
+                                            : ""}
                                     </div>
                                 </>
                             )}
@@ -2636,99 +3153,114 @@ function VoIPDetector() {
                     </div>
                 )}
 
-                {/* DEV-ONLY DIAGNOSTICS PANEL */}
-                {IS_DEV && (
-                    <details className="voip-diagnostics" data-testid="voip-diagnostics" open>
-                        <summary>
-                            <Activity size={14} />
-                            <span>DEV DIAGNOSTICS (WEBRTC / AUDIO / CALLSHIELD)</span>
-                        </summary>
-                        <div className="voip-diag-grid">
-                            <div>
-                                <span>ICE State</span>
-                                <strong data-testid="diag-ice-state">{diagnostics.iceState}</strong>
-                            </div>
-                            <div>
-                                <span>Signaling State</span>
-                                <strong data-testid="diag-signaling-state">
-                                    {diagnostics.signalingState}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Remote Tracks</span>
-                                <strong data-testid="diag-remote-tracks">
-                                    {diagnostics.remoteTrackCount}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>AudioContext</span>
-                                <strong data-testid="diag-audiocontext-state">
-                                    {diagnostics.audioContextState} @{" "}
-                                    {diagnostics.audioContextSampleRate} Hz
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Remote Playing</span>
-                                <strong data-testid="diag-remote-playing">
-                                    {diagnostics.remoteAudioPlaying ? "YES" : "NO"}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Worklet Non-Silent</span>
-                                <strong data-testid="diag-nonsilent-frames">
-                                    {diagnostics.nonSilentFrames} (RMS {diagnostics.lastWorkletRms})
-                                </strong>
-                            </div>
-                            <div>
-                                <span>DF-Arena Windows</span>
-                                <strong data-testid="diag-windows">
-                                    prod:{diagnostics.windowsProduced} sent:{diagnostics.windowsSent}{" "}
-                                    ans:{diagnostics.windowsAnswered} skip:{diagnostics.windowsSkipped}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>STT Engine</span>
-                                <strong data-testid="diag-stt-engine">
-                                    {diagnostics.sttEngine} ({diagnostics.sttStatus}, rc:
-                                    {diagnostics.sttReconnects})
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Last Transcript</span>
-                                <strong data-testid="diag-last-transcript">
-                                    {diagnostics.lastTranscriptTime}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>AI Provider / Latency</span>
-                                <strong data-testid="diag-ai-provider">
-                                    {diagnostics.aiProvider}
-                                    {diagnostics.lastProviderLatencyMs !== null
-                                        ? ` (${diagnostics.lastProviderLatencyMs} ms)`
-                                        : ""}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Last Provider Error</span>
-                                <strong data-testid="diag-ai-error">
-                                    {diagnostics.lastProviderError}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Browser Audio Proc</span>
-                                <strong data-testid="diag-browser-audio-proc">
-                                    {diagnostics.browserAudioProcessing ? "ON (fallback)" : "OFF"}
-                                </strong>
-                            </div>
-                            <div>
-                                <span>Live Window Mode</span>
-                                <strong data-testid="diag-live-window-mode">
-                                    {diagnostics.liveWindowMode}
-                                </strong>
-                            </div>
+                {/* COLLAPSIBLE DIAGNOSTICS PANEL (WEBRTC getStats + AUDIO + DF-ARENA + CALLSHIELD) */}
+                <details className="voip-diagnostics" data-testid="voip-diagnostics" open={IS_DEV}>
+                    <summary>
+                        <Activity size={14} />
+                        <span>DIAGNOSTICS (WEBRTC getStats / AUDIO / DF-ARENA / CALLSHIELD)</span>
+                    </summary>
+                    <div className="voip-diag-grid">
+                        <div>
+                            <span>ICE / Signaling</span>
+                            <strong data-testid="diag-ice-state">
+                                {diagnostics.iceState} / {diagnostics.signalingState}
+                            </strong>
                         </div>
-                    </details>
-                )}
+                        <div>
+                            <span>WebRTC Codec / Bitrate</span>
+                            <strong data-testid="diag-webrtc-codec">
+                                {diagnostics.webrtcCodec}
+                                {diagnostics.webrtcBitrateKbps != null
+                                    ? ` @ ${diagnostics.webrtcBitrateKbps} kbps`
+                                    : ""}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Jitter / Packets Lost</span>
+                            <strong data-testid="diag-webrtc-loss">
+                                {diagnostics.webrtcJitterMs != null ? `${diagnostics.webrtcJitterMs} ms` : "—"} /{" "}
+                                {diagnostics.webrtcPacketsLost} lost
+                            </strong>
+                        </div>
+                        <div>
+                            <span>PLC Concealed / Level</span>
+                            <strong data-testid="diag-webrtc-plc">
+                                {diagnostics.webrtcConcealedSamples} ({diagnostics.webrtcConcealedRatioPct}%)
+                                {diagnostics.webrtcAudioLevel != null ? ` · lvl ${diagnostics.webrtcAudioLevel}` : ""}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Remote Tracks / Playing</span>
+                            <strong data-testid="diag-remote-tracks">
+                                {diagnostics.remoteTrackCount} ({diagnostics.remoteAudioPlaying ? "playing" : "paused"})
+                            </strong>
+                        </div>
+                        <div>
+                            <span>AudioContext</span>
+                            <strong data-testid="diag-audiocontext-state">
+                                {diagnostics.audioContextState} @ {diagnostics.audioContextSampleRate} Hz
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Detect WS (/ws/detect)</span>
+                            <strong data-testid="diag-detect-ws">
+                                {diagnostics.detectWsState} · {diagnostics.modelStatus} ({diagnostics.modelDevice})
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Worklet Non-Silent</span>
+                            <strong data-testid="diag-nonsilent-frames">
+                                {diagnostics.nonSilentFrames} (RMS {diagnostics.lastWorkletRms})
+                            </strong>
+                        </div>
+                        <div>
+                            <span>DF-Arena Frames</span>
+                            <strong data-testid="diag-windows">
+                                prod:{diagnostics.windowsProduced} sent:{diagnostics.windowsSent}{" "}
+                                ans:{diagnostics.windowsAnswered} skip:{diagnostics.windowsSkipped} gaps:{diagnostics.gapCount}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>STT Engine</span>
+                            <strong data-testid="diag-stt-engine">
+                                {diagnostics.sttEngine} ({diagnostics.sttStatus}, rc:{diagnostics.sttReconnects})
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Last Transcript</span>
+                            <strong data-testid="diag-last-transcript">
+                                {diagnostics.lastTranscriptTime}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>AI Provider / Latency</span>
+                            <strong data-testid="diag-ai-provider">
+                                {diagnostics.aiProvider}
+                                {diagnostics.lastProviderLatencyMs !== null
+                                    ? ` (${diagnostics.lastProviderLatencyMs} ms)`
+                                    : ""}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Last Provider Error</span>
+                            <strong data-testid="diag-ai-error">
+                                {diagnostics.lastProviderError}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Browser Audio Proc</span>
+                            <strong data-testid="diag-browser-audio-proc">
+                                {diagnostics.browserAudioProcessing ? "ON (fallback)" : "OFF"}
+                            </strong>
+                        </div>
+                        <div>
+                            <span>Live Window Mode</span>
+                            <strong data-testid="diag-live-window-mode">
+                                {diagnostics.liveWindowMode}
+                            </strong>
+                        </div>
+                    </div>
+                </details>
 
                 {/* REMOTE AUDIO ELEMENT */}
                 <audio

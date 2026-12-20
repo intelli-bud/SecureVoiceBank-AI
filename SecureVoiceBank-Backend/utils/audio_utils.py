@@ -6,101 +6,31 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
+from audio.core import (
+    TARGET_SAMPLE_RATE,
+    preprocess as shared_preprocess,
+    quality_gate as shared_quality_gate,
+    resample_soxr_vhq,
+    rms_to_dbfs as _rms_to_dbfs,
+    sanitize_and_mono as _core_sanitize_and_mono,
+)
 from audio.preprocessing import convert_to_wav, decode_audio_with_pyav
 
-try:
-    import torch
-    import torchaudio.functional as _ta_F
-except Exception:  # pragma: no cover - optional fallback if torchaudio unavailable
-    torch = None
-    _ta_F = None
-
-
-TARGET_SAMPLE_RATE = 16000
 _EPS = 1e-8
 
 
-def _rms_to_dbfs(rms: float) -> float:
-    return float(20.0 * math.log10(max(float(rms), 1e-6)))
-
-
 def _sanitize_and_mono(audio: np.ndarray) -> tuple[np.ndarray, int]:
-    """
-    Ensure 1D finite float32 mono waveform and report original channel count.
-    Guards against stereo-to-mono sign cancellation: if two channels are strongly
-    anti-correlated (phase-inverted, r < -0.5), selects the stronger active
-    channel instead of summing opposing phases to zero.
-    """
-    arr = np.asarray(audio)
-    orig_channels = 1
-    if arr.ndim > 1:
-        if arr.shape[1] <= arr.shape[0]:
-            ch_major = arr.T.astype(np.float32, copy=False)
-        else:
-            ch_major = arr.astype(np.float32, copy=False)
-        orig_channels = int(ch_major.shape[0])
-
-        if orig_channels == 1:
-            arr = ch_major[0]
-        else:
-            # Check for phase-inverted stereo cancellation before averaging
-            c0 = ch_major[0]
-            c1 = ch_major[1]
-            e0 = float(np.dot(c0, c0))
-            e1 = float(np.dot(c1, c1))
-            if orig_channels == 2 and e0 > 1e-10 and e1 > 1e-10:
-                corr = float(np.dot(c0, c1)) / math.sqrt(e0 * e1)
-                if corr < -0.5:
-                    # Anti-phase stereo: average with inverted c1 to avoid cancellation
-                    arr = 0.5 * (c0 - c1)
-                else:
-                    arr = 0.5 * (c0 + c1)
-            else:
-                arr = np.mean(ch_major, axis=0, dtype=np.float32)
-    else:
-        arr = arr.astype(np.float32, copy=False)
-
-    if not np.all(np.isfinite(arr)):
-        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
-    else:
-        arr = arr.astype(np.float32, copy=False)
-
-    return arr, max(1, orig_channels)
+    """Delegate stereo-safe mono + NaN/Inf cleanup to shared audio.core."""
+    mono, orig_channels, _, _ = _core_sanitize_and_mono(audio)
+    return mono, orig_channels
 
 
 def resample_to_16k(audio: np.ndarray, sample_rate: int) -> tuple[np.ndarray, int]:
     """
-    High-fidelity anti-aliased resample to 16 kHz float32.
-
-    Uses wide-passband Kaiser-windowed sinc resampling (torchaudio, width=64,
-    rolloff=0.99) when available so 6.5-7.9 kHz human voice harmonics are
-    preserved without creating a neural-vocoder-like spectral cliff. Falls back
-    to high-order scipy polyphase Kaiser-14 resampling if torchaudio is absent.
+    Single shared anti-aliased resampler (soxr VHQ) used identically across
+    Upload (F1), Live Mic (F2), and VoIP (F3).
     """
-    sr = int(sample_rate)
-    if sr <= 0:
-        raise ValueError(f"Invalid sample rate: {sample_rate}")
-    arr = np.asarray(audio, dtype=np.float32)
-    if sr == TARGET_SAMPLE_RATE or len(arr) == 0:
-        return arr.astype(np.float32, copy=False), TARGET_SAMPLE_RATE
-
-    if _ta_F is not None and torch is not None:
-        with torch.inference_mode():
-            t_in = torch.from_numpy(np.ascontiguousarray(arr, dtype=np.float32))
-            t_out = _ta_F.resample(
-                t_in,
-                orig_freq=sr,
-                new_freq=TARGET_SAMPLE_RATE,
-                lowpass_filter_width=64,
-                rolloff=0.99,
-            )
-            return t_out.numpy().astype(np.float32, copy=False), TARGET_SAMPLE_RATE
-
-    gcd = math.gcd(sr, TARGET_SAMPLE_RATE)
-    up = TARGET_SAMPLE_RATE // gcd
-    down = sr // gcd
-    resampled = resample_poly(arr, up, down, window=("kaiser", 14.0)).astype(np.float32)
-    return resampled, TARGET_SAMPLE_RATE
+    return resample_soxr_vhq(audio, int(sample_rate), TARGET_SAMPLE_RATE), TARGET_SAMPLE_RATE
 
 
 def condition_waveform(
@@ -176,167 +106,16 @@ def analyze_audio_quality(
     sample_rate: int = TARGET_SAMPLE_RATE,
     speech_segments: list[dict] | None = None,
     speech_mask: np.ndarray | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
-    """
-    Compute acoustic quality diagnostics for logging and uncertainty weighting.
-    IMPORTANT: Compressed, narrowband, or noisy audio is NEVER treated as spoof
-    evidence — these metrics are used strictly to gate invalid/silent windows
-    and attenuate confidence toward UNCERTAIN when input quality is severely degraded.
-    """
-    n = len(audio)
-    duration_s = n / float(max(1, sample_rate))
-    if n == 0:
-        return {
-            "duration_s": 0.0,
-            "num_samples": 0,
-            "rms": 0.0,
-            "rms_dbfs": -120.0,
-            "peak": 0.0,
-            "peak_dbfs": -120.0,
-            "clipping_ratio": 0.0,
-            "zero_fraction": 1.0,
-            "noise_floor_rms": 0.0,
-            "noise_floor_dbfs": -120.0,
-            "speech_rms": 0.0,
-            "speech_rms_dbfs": -120.0,
-            "speech_ratio": 0.0,
-            "speech_duration_s": 0.0,
-            "estimated_snr_db": 0.0,
-            "high_freq_energy_ratio": 0.0,
-            "quality_flags": ["empty"],
-            "degraded_quality": True,
-            "quality_score": 0.0,
-        }
-
-    x = audio.astype(np.float32, copy=False)
-    rms = float(np.sqrt(np.mean(x * x)))
-    peak = float(np.max(np.abs(x)))
-    clipping_ratio = float(np.mean(np.abs(x) >= 0.99))
-    zero_fraction = float(np.mean(np.abs(x) < 1e-6))
-    noise_floor_rms = estimate_noise_floor_rms(x, sample_rate)
-
-    if speech_mask is not None and len(speech_mask) == n:
-        active_mask = np.asarray(speech_mask, dtype=np.bool_)
-        speech_samples = int(np.sum(active_mask))
-        speech_ratio = min(1.0, speech_samples / float(n))
-        speech_duration_s = speech_samples / float(max(1, sample_rate))
-        speech_rms = float(np.sqrt(np.mean(x[active_mask] ** 2))) if speech_samples > 0 else 0.0
-    elif speech_segments is not None:
-        speech_samples = 0
-        speech_sq_sum = 0.0
-        for seg in speech_segments:
-            s = max(0, min(n, int(seg["start"])))
-            e = max(s, min(n, int(seg["end"])))
-            if e > s:
-                seg_audio = x[s:e]
-                speech_samples += len(seg_audio)
-                speech_sq_sum += float(np.sum(seg_audio * seg_audio))
-        speech_ratio = min(1.0, speech_samples / float(n))
-        speech_duration_s = speech_samples / float(max(1, sample_rate))
-        speech_rms = math.sqrt(speech_sq_sum / speech_samples) if speech_samples > 0 else 0.0
-    else:
-        frame_len = max(1, int(round(0.02 * sample_rate)))
-        n_frames = max(1, n // frame_len)
-        frames = x[: n_frames * frame_len].reshape(n_frames, frame_len)
-        frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
-        thresh = max(0.005, noise_floor_rms * 2.5)
-        active_frames = frame_rms > thresh
-        speech_samples = int(np.sum(active_frames)) * frame_len
-        speech_ratio = min(1.0, speech_samples / float(n))
-        speech_duration_s = speech_samples / float(max(1, sample_rate))
-        if np.any(active_frames):
-            speech_rms = float(np.sqrt(np.mean(frames[active_frames] ** 2)))
-        else:
-            speech_rms = 0.0
-
-    # Estimate SNR against background noise floor
-    if speech_rms < 1e-5:
-        estimated_snr_db = 0.0
-    elif noise_floor_rms < 1e-5:
-        estimated_snr_db = 40.0
-    else:
-        estimated_snr_db = max(
-            -5.0,
-            min(45.0, 20.0 * math.log10((speech_rms + _EPS) / (noise_floor_rms + _EPS))),
-        )
-
-    # Spectral bandwidth ratio (3.5-7.5 kHz vs 0.1-7.5 kHz) — diagnostic only
-    high_freq_ratio = 0.0
-    if n >= 512 and rms >= 1e-5:
-        # Analyze up to 4 seconds for fast O(N log N) FFT
-        spec_slice = x[: min(n, sample_rate * 4)]
-        window = np.hanning(len(spec_slice)).astype(np.float32)
-        power = np.abs(np.fft.rfft(spec_slice * window)) ** 2
-        freqs = np.fft.rfftfreq(len(spec_slice), d=1.0 / sample_rate)
-        band_total = float(np.sum(power[(freqs >= 100.0) & (freqs <= 7500.0)]))
-        band_high = float(np.sum(power[(freqs >= 3500.0) & (freqs <= 7500.0)]))
-        if band_total > 0.0:
-            high_freq_ratio = band_high / band_total
-
-    flags: list[str] = []
-    quality_score = 1.0
-
-    if speech_ratio < 0.35:
-        flags.append("low_speech_ratio")
-        quality_score *= 0.55
-    elif speech_ratio < 0.55:
-        flags.append("moderate_pauses")
-        quality_score *= 0.85
-
-    if estimated_snr_db < 8.0 and noise_floor_rms >= 5e-4:
-        flags.append("very_low_snr")
-        quality_score *= 0.50
-    elif estimated_snr_db < 14.0 and noise_floor_rms >= 5e-4:
-        flags.append("moderate_noise")
-        quality_score *= 0.80
-
-    if clipping_ratio > 0.02:
-        flags.append("heavy_clipping")
-        quality_score *= 0.60
-    elif clipping_ratio > 0.005:
-        flags.append("mild_clipping")
-        quality_score *= 0.88
-
-    if zero_fraction > 0.20:
-        flags.append("high_zero_dropout")
-        quality_score *= 0.60
-
-    rms_dbfs = _rms_to_dbfs(rms)
-    speech_rms_dbfs = _rms_to_dbfs(speech_rms)
-    if speech_rms_dbfs < -42.0 and speech_samples > 0:
-        flags.append("very_quiet")
-        quality_score *= 0.70
-
-    if high_freq_ratio < 0.003 and speech_rms >= 1e-3:
-        flags.append("narrowband_or_heavy_compression")
-        quality_score *= 0.85
-
-    quality_score = max(0.1, min(1.0, round(quality_score, 4)))
-    degraded_quality = quality_score < 0.65 or any(
-        f in flags for f in ("very_low_snr", "heavy_clipping", "low_speech_ratio", "high_zero_dropout")
+    """Delegate directly to unified audio.core.quality_gate()."""
+    return shared_quality_gate(
+        audio,
+        sample_rate=sample_rate,
+        speech_segments=speech_segments,
+        speech_mask=speech_mask,
+        **kwargs,
     )
-
-    return {
-        "duration_s": round(duration_s, 3),
-        "num_samples": n,
-        "rms": round(rms, 6),
-        "rms_dbfs": round(rms_dbfs, 2),
-        "peak": round(peak, 6),
-        "peak_dbfs": round(_rms_to_dbfs(peak), 2),
-        "clipping_ratio": round(clipping_ratio, 6),
-        "zero_fraction": round(zero_fraction, 6),
-        "noise_floor_rms": round(noise_floor_rms, 6),
-        "noise_floor_dbfs": round(_rms_to_dbfs(noise_floor_rms), 2),
-        "speech_rms": round(speech_rms, 6),
-        "speech_rms_dbfs": round(speech_rms_dbfs, 2),
-        "speech_ratio": round(speech_ratio, 4),
-        "speech_duration_s": round(speech_duration_s, 3),
-        "estimated_snr_db": round(estimated_snr_db, 2),
-        "high_freq_energy_ratio": round(high_freq_ratio, 6),
-        "quality_flags": flags,
-        "degraded_quality": degraded_quality,
-        "quality_score": quality_score,
-    }
 
 
 def extract_natural_speech(
@@ -605,7 +384,7 @@ def decode_native_audio_bytes_with_metadata(
         except Exception:
             pass
 
-    # Try in-memory PyAV decode before touching disk
+    # Try in-memory PyAV decode at NATIVE sample rate before touching disk
     try:
         import av
 
@@ -616,34 +395,38 @@ def decode_native_audio_bytes_with_metadata(
                 raise RuntimeError("No audio stream found in container")
             orig_sr = int(stream.rate or TARGET_SAMPLE_RATE)
             orig_channels = int(stream.channels or 1)
-            resampler = av.audio.resampler.AudioResampler(
-                format="flt",
-                layout="mono",
-                rate=TARGET_SAMPLE_RATE,
-            )
+            resampler = av.audio.resampler.AudioResampler(format="flt")
             chunks: list[np.ndarray] = []
             for frame in container.decode(stream):
+                if orig_sr <= 0 and frame.sample_rate:
+                    orig_sr = int(frame.sample_rate)
                 for resampled in resampler.resample(frame):
                     arr = resampled.to_ndarray()
-                    chunks.append(arr.reshape(-1).astype(np.float32, copy=False))
+                    if arr.size > 0:
+                        if arr.ndim == 2 and arr.shape[0] == 1 and orig_channels > 1 and arr.shape[1] % orig_channels == 0:
+                            arr = arr.reshape(-1, orig_channels).T
+                        chunks.append(arr.astype(np.float32, copy=False))
             for resampled in resampler.resample(None):
                 arr = resampled.to_ndarray()
-                chunks.append(arr.reshape(-1).astype(np.float32, copy=False))
+                if arr.size > 0:
+                    if arr.ndim == 2 and arr.shape[0] == 1 and orig_channels > 1 and arr.shape[1] % orig_channels == 0:
+                        arr = arr.reshape(-1, orig_channels).T
+                    chunks.append(arr.astype(np.float32, copy=False))
         finally:
             container.close()
 
-        audio = np.concatenate(chunks, axis=0) if chunks else np.empty(0, dtype=np.float32)
-        audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32, copy=False)
+        combined = np.concatenate(chunks, axis=-1) if chunks else np.empty(0, dtype=np.float32)
+        audio, orig_channels = _sanitize_and_mono(combined)
         meta = {
             "orig_sample_rate": orig_sr,
-            "sample_rate": TARGET_SAMPLE_RATE,
+            "sample_rate": orig_sr,
             "orig_channels": orig_channels,
             "channels": 1,
-            "orig_duration_s": round(len(audio) / float(TARGET_SAMPLE_RATE), 4),
-            "prepared_duration_s": round(len(audio) / float(TARGET_SAMPLE_RATE), 4),
-            "decode_backend": "pyav-memory",
+            "orig_duration_s": round(len(audio) / float(max(1, orig_sr)), 4),
+            "prepared_duration_s": round(len(audio) / float(max(1, orig_sr)), 4),
+            "decode_backend": "pyav-memory-native",
         }
-        return audio, TARGET_SAMPLE_RATE, meta
+        return audio, orig_sr, meta
     except Exception:
         pass
 

@@ -27,8 +27,8 @@ import av
 import numpy as np
 import pytest
 import soundfile as sf
+import soxr
 import torch
-import torchaudio
 from fastapi.testclient import TestClient
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -80,17 +80,7 @@ def _float32_wav_bytes(audio: np.ndarray, sr: int) -> bytes:
 def _upsample(audio_16k: np.ndarray, target_sr: int) -> np.ndarray:
     if target_sr == 16000:
         return audio_16k.astype(np.float32, copy=True)
-    return (
-        torchaudio.functional.resample(
-            torch.from_numpy(audio_16k.astype(np.float32)),
-            16000,
-            target_sr,
-            lowpass_filter_width=64,
-            rolloff=0.99,
-        )
-        .numpy()
-        .astype(np.float32)
-    )
+    return soxr.resample(audio_16k.astype(np.float32), 16000, target_sr, quality="VHQ").astype(np.float32)
 
 
 def _opus_roundtrip_48k(audio_16k: np.ndarray, bitrate: int = 128000) -> np.ndarray:
@@ -329,14 +319,22 @@ def test_step0_upload_vs_live_tensor_parity_zero_lag(monkeypatch, tmp_path):
     assert max_diff16 < 1e-4, f"Upload vs Live 16k max_abs_diff too high: {max_diff16}"
     assert abs(m_up["probabilities"]["raw_spoof"] - m_l16["probabilities"]["raw_spoof"]) < 0.001
 
-    # Live 48 kHz and 44.1 kHz (zero-lag anti-aliased resampling parity)
+    # Live 48 kHz and 44.1 kHz vs Upload at the SAME native sample rate (zero-lag resampling parity)
     for sr in (48000, 44100):
+        sig_sr = _upsample(speech, sr)
+        r_up_sr = CLIENT.post(
+            "/api/detect",
+            files={"file": (f"parity_up{sr}.wav", _float32_wav_bytes(sig_sr, sr), "audio/wav")},
+        )
+        assert r_up_sr.status_code == 200
+        w_up_sr, m_up_sr = _first_window("upload", f"parity_up{sr}")
+
         sid = f"parity{sr}_{uuid.uuid4().hex[:6]}"
-        _replay_stream(_upsample(speech, sr), sr, "live", sid)
+        _replay_stream(sig_sr, sr, "live", sid)
         w_l, m_l = _first_window("live", sid)
-        cos = float(np.dot(w_up, w_l) / (np.linalg.norm(w_up) * np.linalg.norm(w_l) + 1e-12))
-        assert cos > 0.999, f"Upload vs Live {sr} Hz cosine too low (possible lag/aliasing): {cos}"
-        assert abs(m_up["probabilities"]["raw_spoof"] - m_l["probabilities"]["raw_spoof"]) < 0.03
+        cos = float(np.dot(w_up_sr, w_l) / (np.linalg.norm(w_up_sr) * np.linalg.norm(w_l) + 1e-12))
+        assert cos > 0.9999, f"Upload vs Live {sr} Hz cosine too low (possible lag/aliasing): {cos}"
+        assert abs(m_up_sr["probabilities"]["raw_spoof"] - m_l["probabilities"]["raw_spoof"]) < 0.03
 
 
 # =============================================================================
@@ -526,10 +524,10 @@ console.log(JSON.stringify(out));
 """
     proc = subprocess.run([node, "-e", js_harness], capture_output=True, text=True, check=True)
     data = json.loads(proc.stdout.strip())
-    assert data["count"] == 2
-    assert data["seqs"] == [0, 1]
-    assert data["starts"] == [0, 96000]
-    assert data["lengths"] == [96000, 96000]
+    assert data["count"] == 4
+    assert data["seqs"] == [0, 1, 2, 3]
+    assert data["starts"] == [0, 48000, 96000, 144000]
+    assert data["lengths"] == [48000, 48000, 48000, 48000]
     assert data["maxStep"] < 0.03, f"Step discontinuity detected at 128-sample boundary: {data['maxStep']}"
     assert data["afterResetSeq"] == 0 and data["afterResetTotal"] == 0
 

@@ -46,12 +46,9 @@ def decode_audio_with_pyav(
         orig_sr = int(stream.rate or 0)
         orig_channels = int(stream.channels or 1)
 
-        # Decode at native channel layout first so anti-phase stereo cancellation
-        # can be detected before mono downmixing and resampling.
-        resampler = av.audio.resampler.AudioResampler(
-            format="flt",
-            rate=target_sample_rate,
-        )
+        # Decode at native sample rate and channel layout, then route mono mix +
+        # resampling through the single shared audio.core (soxr VHQ) pipeline.
+        resampler = av.audio.resampler.AudioResampler(format="flt")
 
         chunks: list[np.ndarray] = []
         for frame in container.decode(stream):
@@ -62,12 +59,10 @@ def decode_audio_with_pyav(
             for resampled in resampler.resample(frame):
                 arr = resampled.to_ndarray()
                 if arr.size > 0:
-                    # PyAV planar 'flt' returns (channels, samples) or (1, samples*channels) for packed
                     if arr.ndim == 2 and arr.shape[0] == 1 and orig_channels > 1 and arr.shape[1] % orig_channels == 0:
                         arr = arr.reshape(-1, orig_channels).T
                     chunks.append(arr.astype(np.float32, copy=False))
 
-        # Flush resampler tail
         for resampled in resampler.resample(None):
             arr = resampled.to_ndarray()
             if arr.size > 0:
@@ -77,29 +72,22 @@ def decode_audio_with_pyav(
     finally:
         container.close()
 
+    from audio.core import resample_soxr_vhq, sanitize_and_mono
+
+    native_sr = orig_sr or target_sample_rate
     if not chunks:
         audio = np.empty(0, dtype=np.float32)
     else:
         combined = np.concatenate(chunks, axis=-1)
-        if combined.ndim == 2 and combined.shape[0] == 2:
-            c0, c1 = combined[0], combined[1]
-            e0 = float(np.dot(c0, c0))
-            e1 = float(np.dot(c1, c1))
-            if e0 > 1e-10 and e1 > 1e-10 and (float(np.dot(c0, c1)) / np.sqrt(e0 * e1)) < -0.5:
-                audio = (0.5 * (c0 - c1)).astype(np.float32)
-            else:
-                audio = (0.5 * (c0 + c1)).astype(np.float32)
-        elif combined.ndim == 2:
-            audio = np.mean(combined, axis=0, dtype=np.float32)
-        else:
-            audio = combined.reshape(-1).astype(np.float32, copy=False)
+        mono, orig_channels, _, _ = sanitize_and_mono(combined)
+        audio = resample_soxr_vhq(mono, native_sr, int(target_sample_rate))
 
     orig_duration_s = len(audio) / float(target_sample_rate) if target_sample_rate > 0 else 0.0
     metadata = {
-        "orig_sample_rate": orig_sr or target_sample_rate,
+        "orig_sample_rate": native_sr,
         "orig_channels": max(1, orig_channels),
         "orig_duration_s": round(orig_duration_s, 4),
-        "decode_backend": "pyav",
+        "decode_backend": "pyav+soxr_vhq",
     }
     return audio, int(target_sample_rate), metadata
 

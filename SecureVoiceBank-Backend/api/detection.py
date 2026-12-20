@@ -6,10 +6,12 @@ import tempfile
 import torch
 from fastapi import APIRouter, UploadFile, File, HTTPException
 
+from audio.core import preprocess as shared_preprocess, quality_gate as shared_quality_gate
 from audio.vad import detect_speech
-from models.shared import detector
+from models.inference_service import InferenceQueueFullError, ModelUnavailableError
+from models.shared import detector, inference_service
+from models.temporal import UI_STATE_LABELS, get_mode_config
 from utils.audio_utils import (
-    analyze_audio_quality,
     condition_waveform,
     decode_and_prepare_audio_with_metadata,
     extract_natural_speech,
@@ -24,6 +26,11 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
 
 def _process_upload_detection(input_path: str, input_suffix: str, filename: str):
+    if inference_service.status == "UNAVAILABLE" or detector is None:
+        raise ModelUnavailableError(
+            inference_service.init_error or "DF-Arena 1B voice detection model is unavailable."
+        )
+
     try:
         audio, sample_rate, audio_meta = decode_and_prepare_audio_with_metadata(
             input_path,
@@ -84,6 +91,8 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             "duration": round(len(audio) / float(sample_rate), 2),
             "sample_rate": sample_rate,
             "speech_detected": False,
+            "ui_state": UI_STATE_LABELS["NO_SPEECH"],
+            "model_status": inference_service.status,
             "message": "No speech detected.",
         }
 
@@ -104,6 +113,8 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             "duration": round(len(audio) / float(sample_rate), 2),
             "sample_rate": sample_rate,
             "speech_detected": False,
+            "ui_state": UI_STATE_LABELS["NO_SPEECH"],
+            "model_status": inference_service.status,
             "message": "No usable speech detected.",
         }
 
@@ -115,12 +126,22 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
             "duration": round(len(audio) / float(sample_rate), 2),
             "sample_rate": sample_rate,
             "speech_detected": False,
+            "ui_state": UI_STATE_LABELS["NO_SPEECH"],
+            "model_status": inference_service.status,
             "message": "Speech segment too short for reliable analysis.",
         }
 
-    speech_audio = condition_waveform(speech_audio, remove_dc=True, normalize_level=False)
-    quality = analyze_audio_quality(speech_audio, sample_rate)
-    quality["speech_ratio"] = vad_meta["speech_ratio"]
+    mode_cfg = get_mode_config("upload")
+    speech_audio = shared_preprocess(speech_audio, sample_rate, remove_dc=True, clip_ceiling=0.98)
+    quality = shared_quality_gate(
+        speech_audio,
+        sample_rate,
+        mode="upload",
+        min_speech_ratio=mode_cfg.min_speech_ratio,
+        min_rms_dbfs=mode_cfg.min_rms_dbfs,
+        min_snr_db=mode_cfg.min_snr_db,
+    )
+    quality["speech_ratio"] = max(float(quality.get("speech_ratio", 0.0)), float(vad_meta["speech_ratio"]))
 
     log_diagnostic(
         "upload_prepared",
@@ -133,14 +154,16 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
         speech_duration_s=round(len(speech_audio) / float(sample_rate), 2),
         rms_dbfs=quality["rms_dbfs"],
         estimated_snr_db=quality["estimated_snr_db"],
+        quality_status=quality["status"],
     )
 
-    # Run DF-Arena on natural speech audio in upload mode
+    # Run DF-Arena through the singleton bounded inference service queue
     detection = detector.detect(
         speech_audio,
         source_mode="upload",
         audio_quality=quality,
         debug_tag=filename,
+        window_infer_fn=inference_service.submit_sync,
     )
     speech_duration = len(speech_audio) / float(sample_rate)
 
@@ -151,6 +174,9 @@ def _process_upload_detection(input_path: str, input_suffix: str, filename: str)
         "speech_duration": round(speech_duration, 2),
         "sample_rate": sample_rate,
         "speech_detected": True,
+        "ui_state": detection["ui_state"],
+        "model_status": inference_service.status,
+        "audio_quality": quality,
         "detection": detection,
     }
 
@@ -200,6 +226,22 @@ async def detect_voice(file: UploadFile = File(...)):
 
     except HTTPException:
         raise
+
+    except (ModelUnavailableError, InferenceQueueFullError) as unavail_err:
+        log_diagnostic(
+            "upload_model_unavailable",
+            level=logging.ERROR,
+            filename=file.filename,
+            error=str(unavail_err),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "ui_state": UI_STATE_LABELS["UNAVAILABLE"],
+                "model_status": inference_service.status,
+                "message": str(unavail_err),
+            },
+        )
 
     except Exception as error:
         log_diagnostic(

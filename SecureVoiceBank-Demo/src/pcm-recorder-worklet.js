@@ -50,16 +50,29 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
         return mono;
     }
 
-    _computeRms(samples) {
+    _computeStats(samples) {
         if (!samples || samples.length === 0) {
-            return 0;
+            return { rms: 0, peak: 0, clippingPct: 0 };
         }
         let sumSq = 0;
+        let peak = 0;
+        let clipped = 0;
         for (let i = 0; i < samples.length; i++) {
             const v = samples[i];
+            const av = v < 0 ? -v : v;
             sumSq += v * v;
+            if (av > peak) peak = av;
+            if (av >= 0.99) clipped += 1;
         }
-        return Math.sqrt(sumSq / samples.length);
+        return {
+            rms: Math.sqrt(sumSq / samples.length),
+            peak,
+            clippingPct: (clipped / samples.length) * 100.0,
+        };
+    }
+
+    _computeRms(samples) {
+        return this._computeStats(samples).rms;
     }
 
     _combine(buffers, totalSamples) {
@@ -111,17 +124,17 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
             this.streamSampleCount = remaining.length;
         }
 
-        // 2. Continuous 2-second raw Float32 PCM chunks with monotonic sequence
-        //    numbers feeding the backend native-rate rolling ring buffer.
+        // 2. Continuous 1-second raw Float32 PCM chunks with monotonic sequence
+        //    numbers feeding the backend native-rate rolling ring buffer (~1 s hop).
         this.windowBuffer.push(copyForWindow);
         this.windowSampleCount += copyForWindow.length;
 
-        const targetSamples = Math.round(sampleRate * 2);
+        const targetSamples = Math.round(sampleRate * 1.0);
 
         if (this.windowSampleCount >= targetSamples) {
             const combined = this._combine(this.windowBuffer, this.windowSampleCount);
             const chunkSamples = combined.slice(0, targetSamples);
-            const rms = this._computeRms(chunkSamples);
+            const stats = this._computeStats(chunkSamples);
             const seq = this.chunkSeq++;
             const startSample = this.totalSamplesEmitted;
             this.totalSamplesEmitted += chunkSamples.length;
@@ -134,7 +147,9 @@ class PCMRecorderProcessor extends AudioWorkletProcessor {
                     samples: chunkSamples,
                     sampleRate,
                     numChannels,
-                    rms,
+                    rms: stats.rms,
+                    peak: stats.peak,
+                    clippingPct: stats.clippingPct,
                 },
                 [chunkSamples.buffer]
             );
