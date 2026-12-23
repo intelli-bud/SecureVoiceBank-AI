@@ -6,6 +6,11 @@ import {
 
 const HISTORY_KEY = "securevoicebank_detection_history";
 
+/**
+ * Read the stored JSON without validating individual entries.
+ * Missing or unparseable data yields an empty list.
+ * @returns {Array<object>} History entries in storage order.
+ */
 export function getHistory() {
     try {
         const stored = getStorageItem(HISTORY_KEY);
@@ -22,6 +27,12 @@ export function getHistory() {
 }
 
 
+/**
+ * Prepend an entry and notify listeners after writing it to storage.
+ * @param {object} entry Detection fields. Supplied id and timestamp fields
+ * override the generated millisecond ID and ISO timestamp.
+ * @returns {object|null} Saved entry or null if saving or notification fails.
+ */
 export function saveHistory(entry) {
     try {
         const history = getHistory();
@@ -61,6 +72,10 @@ export function clearHistory() {
 
 const SETTINGS_KEY = "securevoicebank_settings";
 
+/**
+ * @returns {boolean} True unless autoSaveHistory is explicitly false.
+ * Missing or unreadable settings preserve the enabled default.
+ */
 export function isHistoryAutoSaveEnabled() {
     try {
         const stored =
@@ -84,6 +99,10 @@ export function isHistoryAutoSaveEnabled() {
     }
 }
 
+/**
+ * @returns {boolean} True unless showConfidence is explicitly false.
+ * Missing or unreadable settings preserve the visible default.
+ */
 export function isConfidenceVisible() {
     try {
         const stored =
