@@ -39,3 +39,18 @@ test("missing history returns null without creating a key", (t) => {
     assert.equal(getStorageItem(current, storage), null);
     assert.equal(write.mock.callCount(), 0);
 });
+
+test("a failed or unverifiable copy warns and returns the original value", (t) => {
+    const warn = t.mock.method(console, "warn", () => {});
+    for (const write of [
+        () => { throw new Error("Storage full"); },
+        () => {}, // Simulate a write that silently fails to persist.
+    ]) {
+        const storage = makeStorage([[legacy, "existing history"]]);
+        storage.setItem = write;
+        assert.equal(getStorageItem(current, storage), "existing history");
+        assert.equal(storage.getItem(current), null);
+        assert.equal(storage.getItem(legacy), "existing history");
+    }
+    assert.equal(warn.mock.callCount(), 2);
+});
