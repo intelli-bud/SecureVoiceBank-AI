@@ -16,3 +16,12 @@ Use little-endian byte order throughout. Send the header and samples in one bina
 | 12 | float32 array | Mono PCM samples |
 
 At 48 kHz, one second occupies 192,012 bytes including the header.
+
+## Diagnose rejected audio
+
+For a `type: error` reply, read `message` and check the frame in this order.
+
+1. Verify that the header occupies all 12 bytes.
+2. Subtract 12 from the message length. The remainder must be positive and divisible by four.
+3. Check the rate in the header against the inclusive range 8,000 to 192,000 Hz.
+4. Divide the payload byte count by four and then by the rate. Split frames longer than 12 seconds.
