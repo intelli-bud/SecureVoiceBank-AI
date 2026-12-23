@@ -17,3 +17,7 @@ Both helpers read `securevoicebank_settings`. Only the JSON boolean `false` disa
 ## Add an entry from a component
 
 `saveHistory(entry)` prepends the new record, so insertion order determines which entry comes first. It supplies a millisecond ID and an ISO timestamp before spreading the caller's fields. Omit `id` and `timestamp` to keep those defaults. The helper returns the new entry on success and `null` on a caught error.
+
+## Diagnose stale views
+
+[History](../SecureVoiceBank-Demo/src/pages/History.jsx) and [Analytics](../SecureVoiceBank-Demo/src/pages/Analytics.jsx) load records on mount and listen for `securevoicebank-history-updated` on `window`. The save and clear helpers dispatch this event. Writing directly to local storage bypasses the notification, so a mounted view can keep showing its previous data.
