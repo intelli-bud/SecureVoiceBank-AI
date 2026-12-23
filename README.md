@@ -177,6 +177,18 @@ curl -i -F "file=@/path/to/synthetic.wav" http://127.0.0.1:8000/api/detect
 Check `model_status` in the health JSON even when HTTP returns 200. It distinguishes `READY`, `DEGRADED` and `UNAVAILABLE`. Uploads use the multipart field `file`. An empty upload returns 400, an upload over 20 MB returns 413, and a full inference queue or unavailable model can return 503.
 
 ## Running Automated Verification Suites
+
+From the repository root, activate the backend environment. The test modules also import pytest, PyAV (`av`), HTTPX and Playwright. Check the environment before running the suite.
+
+```sh
+python -c "import pytest, av, httpx, playwright, soundfile, soxr"
+python -m pytest -q tests
+```
+
+The browser scenarios below are standalone scripts. Install the Chromium runtime with `python -m playwright install chromium`, start both services and check the fixture paths first. Several scripts assume `/home/user3/SecureVoiceBank-AI/tests/audio/` and a specific launcher path. The ignored fixtures must be supplied separately. Use synthetic audio for these checks.
+
+### Commands on the verified Linux host
+
 ```bash
 # Production build check
 cd /home/user3/SecureVoiceBank-AI/SecureVoiceBank-Demo && npm run build
