@@ -23,3 +23,7 @@ Read `speech_detected` before accessing `detection`. The handler can return `suc
 ## Handle temporary inference failures
 
 Both an unavailable model and a full inference queue produce HTTP 503. The `detail` field is an object here. Use `detail.message` for the explanation and `detail.model_status` for diagnostics. A full queue alone does not establish that model initialization failed.
+
+## Send live chunks
+
+[POST /api/live-detect](../SecureVoiceBank-Backend/api/live_detection.py) accepts multipart `file` plus optional form fields `session_id`, `source`, `seq` (integer) and `telemetry` (string). Keep the session ID consistent across chunks. Each file has its own 20 MiB limit. Empty chunks return HTTP 400.
