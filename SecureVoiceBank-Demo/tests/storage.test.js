@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { getStorageItem } from "../src/utils/storage.js";
+import { getStorageItem, removeStorageItem } from "../src/utils/storage.js";
 
 const current = "securevoicebank_detection_history";
 const legacy = "vigil_detection_history";
@@ -53,4 +53,18 @@ test("a failed or unverifiable copy warns and returns the original value", (t) =
         assert.equal(storage.getItem(legacy), "existing history");
     }
     assert.equal(warn.mock.callCount(), 2);
+});
+
+test("removing history prevents a later read from restoring legacy data", () => {
+    const storage = makeStorage([
+        [current, "new history"],
+        [legacy, "old history"],
+        ["other", "keep"],
+    ]);
+    removeStorageItem(current, storage);
+
+    assert.equal(storage.getItem(current), null);
+    assert.equal(storage.getItem(legacy), null);
+    assert.equal(getStorageItem(current, storage), null);
+    assert.equal(storage.getItem("other"), "keep");
 });
