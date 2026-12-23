@@ -19,3 +19,7 @@ Read `speech_detected` before accessing `detection`. The handler can return `suc
 ## Interpret the two durations
 
 `duration` measures the prepared recording. `speech_duration` measures the extracted audio passed to the detector. Both values are in seconds rounded to two decimal places. Extraction preserves pauses up to 800 ms, so the latter can include silence.
+
+## Handle temporary inference failures
+
+Both an unavailable model and a full inference queue produce HTTP 503. The `detail` field is an object here. Use `detail.message` for the explanation and `detail.model_status` for diagnostics. A full queue alone does not establish that model initialization failed.
