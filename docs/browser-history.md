@@ -3,3 +3,7 @@
 ## Locate saved results
 
 [The history helper](../SecureVoiceBank-Demo/src/utils/history.js) reads `securevoicebank_detection_history` from browser local storage. Check the browser profile and site origin where you ran the analysis. If the stored JSON cannot be parsed, `getHistory()` logs an error and returns an empty list. Check the console before assuming the records were cleared.
+
+## Recover older entries
+
+[The storage helper](../SecureVoiceBank-Demo/src/utils/storage.js) consults `vigil_detection_history` only when the current key is absent. Even an empty string in the current key takes precedence. When the helper finds a legacy value, it tries to copy and verify it. A migration warning can appear even while the page still displays the legacy data.
