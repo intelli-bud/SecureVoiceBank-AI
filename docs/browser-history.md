@@ -25,3 +25,7 @@ Both helpers read `securevoicebank_settings`. Only the JSON boolean `false` disa
 ## Interpret the AI detection rate
 
 Analytics divides the number of records with verdict `AI` by the total record count and multiplies by 100. For example, two `AI`, one `GENUINE` and one `UNCERTAIN` record produce a 50% detection rate. The uncertain record stays in the denominator. An empty history yields 0%.
+
+## Clear saved analyses
+
+Confirming the clear dialog on the History page removes both the current and legacy history keys. Removing both prevents a later read from restoring the old entries. The page also clears its expanded selection. The separate settings key remains in place.
