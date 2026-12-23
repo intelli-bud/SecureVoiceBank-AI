@@ -13,3 +13,7 @@ python -m uvicorn main:app --host 127.0.0.1 --port 8000
 cd SecureVoiceBank-Demo
 npm run dev
 ```
+
+## Find the browser URL
+
+Open `http://127.0.0.1:5173` for the default setup. [Vite](../SecureVoiceBank-Demo/vite.config.js) uses strict port selection by default, so a busy port stops startup. Setting `VITE_PORT` supplies a preferred port and disables strict selection. Check the URL printed by Vite in that case.
