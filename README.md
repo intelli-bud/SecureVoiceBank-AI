@@ -165,6 +165,17 @@ ssh -L 5173:127.0.0.1:5173 -L 8000:127.0.0.1:8000 your-user@your-host
 ```
 Then open `http://localhost:5173`.
 
+## Check the HTTP API
+
+With the backend running, inspect its health and submit a synthetic sample. Replace the sample path with a file you have permission to use.
+
+```sh
+curl -sS http://127.0.0.1:8000/api/health
+curl -i -F "file=@/path/to/synthetic.wav" http://127.0.0.1:8000/api/detect
+```
+
+Check `model_status` in the health JSON even when HTTP returns 200. It distinguishes `READY`, `DEGRADED` and `UNAVAILABLE`. Uploads use the multipart field `file`. An empty upload returns 400, an upload over 20 MB returns 413, and a full inference queue or unavailable model can return 503.
+
 ## Running Automated Verification Suites
 ```bash
 # Production build check
