@@ -29,3 +29,7 @@ Send raw signed 16-bit little-endian PCM. Omit the [detection socket header](det
 ## Render transcript events
 
 Use `is_final` to distinguish a temporary caption from a completed turn. Each `transcript` event includes `text`, `stt_engine` and a server timestamp in milliseconds. Only final text that remains nonempty after trimming enters the conversation for risk analysis.
+
+## Interpret delayed risk updates
+
+The first turn can trigger analysis immediately. During normal operation the handler spaces analysis starts at least four seconds apart, so several turns can share one update. It joins the latest 20 turns with newlines and passes only the last 3,000 characters of that text to the analyzer.
