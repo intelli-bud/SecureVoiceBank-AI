@@ -21,3 +21,21 @@ test("a current value takes precedence even when it is empty", () => {
         assert.equal(storage.getItem(current), value);
     }
 });
+
+test("a legacy read copies the value once and preserves the original", (t) => {
+    const storage = makeStorage([[legacy, "old history"]]);
+    const write = t.mock.method(storage, "setItem");
+
+    assert.equal(getStorageItem(current, storage), "old history");
+    assert.equal(storage.getItem(current), "old history");
+    assert.equal(storage.getItem(legacy), "old history");
+    assert.equal(getStorageItem(current, storage), "old history");
+    assert.equal(write.mock.callCount(), 1);
+});
+
+test("missing history returns null without creating a key", (t) => {
+    const storage = makeStorage();
+    const write = t.mock.method(storage, "setItem");
+    assert.equal(getStorageItem(current, storage), null);
+    assert.equal(write.mock.callCount(), 0);
+});
