@@ -7,3 +7,7 @@ Send a multipart `file` field with a filename to [POST /api/detect](../SecureVoi
 ```sh
 curl -F "file=@sample.wav" http://127.0.0.1:8000/api/detect
 ```
+
+## Diagnose a rejected file
+
+The handler reads 1 MiB chunks and returns HTTP 413 once the file exceeds 20 MiB (20,971,520 bytes). For HTTP 400, check `detail` for an empty file, missing filename or decoding failure before retrying.
