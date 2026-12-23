@@ -29,3 +29,7 @@ For a `type: error` reply, read `message` and check the frame in this order.
 ## Inspect a running stream
 
 Send `{"type":"ping"}` for a `pong` carrying `model_status`. To report WebRTC measurements, send a `stats` message such as `{"type":"stats","jitter_ms":2.1,"packets_lost":0}`. The server returns the updated statistics under `webrtc_stats` in `stats_ack`.
+
+## Recover after a track change
+
+Send `{"type":"reset","reason":"track_replaced"}` to clear buffered audio. The handler waits for any active inference task before resetting, so acknowledgment can be delayed. Look for `reset_ack` with the reason, collecting state and updated diagnostics.
