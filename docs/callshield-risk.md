@@ -30,3 +30,9 @@ The credential check splits the transcript at periods, exclamation marks, questi
 ## Compare local and cloud findings
 
 The manager computes a local result before asking the cloud provider. If local rules detect an attempt to manipulate scoring, assign HIGH or CRITICAL and outrank the cloud level, the manager adopts the local level and recommendation. It keeps the higher score and appends any missing local reasons. This adjustment can occur with `fallback_used` set to `false`.
+
+## Diagnose a downgraded critical result
+
+The manager checks for a protective reminder after comparing risk levels. If `legit_warning_detected` is true and the current level is CRITICAL, it changes the level to LOW, caps the score at 15 and replaces the reasons and recommendation.
+
+The flag requires a matching reminder and no detected credential demand. Other indicators, including urgency, can still be present.
