@@ -12,7 +12,7 @@ const hooks = registerHooks({
         return nextResolve(specifier, context);
     },
 });
-const { getHistory } = await import(historyUrl);
+const { clearHistory, getHistory, saveHistory } = await import(historyUrl);
 hooks.deregister();
 
 const historyKey = "securevoicebank_detection_history";
@@ -43,4 +43,23 @@ test("malformed history is reported and left intact", (t) => {
     assert.deepEqual(getHistory(), []);
     assert.equal(log.mock.callCount(), 1);
     assert.equal(localStorage.getItem(historyKey), "{");
+});
+
+test("listeners see newest-first history immediately after each save and clear", (t) => {
+    const browser = installWindow(t);
+    const snapshots = [];
+    browser.addEventListener("securevoicebank-history-updated", () => {
+        snapshots.push(getHistory());
+    });
+
+    const first = saveHistory({ source: "upload" });
+    assert.equal(typeof first.id, "number");
+    assert.equal(new Date(first.timestamp).toISOString(), first.timestamp);
+    const second = saveHistory({ source: "mic", id: 7 });
+    assert.equal(second.id, 7);
+    assert.equal(second.source, "mic");
+
+    clearHistory();
+    assert.deepEqual(snapshots, [[first], [second, first], []]);
+    assert.equal(browser.localStorage.getItem(historyKey), null);
 });
