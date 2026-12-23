@@ -19,3 +19,9 @@ The [room manager](../SecureVoiceBank-Backend/api/signaling.py) accepts the sock
 ## Follow the signaling exchange
 
 The server forwards `offer`, `answer` and `ice-candidate` JSON messages to the other participant. A `leave` message exits the receive loop. Handle `peer-left` on the remaining client for both explicit departures and socket disconnects.
+
+## Start transcription
+
+On [WS /ws/callshield](../SecureVoiceBank-Backend/api/callshield.py), send `{"type":"config","sample_rate":48000}` with the actual input rate before sending audio. The handler ignores audio while there is no transcriber.
+
+Send raw signed 16-bit little-endian PCM. Omit the [detection socket header](detection-socket.md#encode-a-frame). CallShield converts the stream to 16 kHz and passes through audio already at that rate. Text and binary messages each have a 1 MiB limit.
