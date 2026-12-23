@@ -116,6 +116,23 @@ Copy `SecureVoiceBank-Backend/.env.example` to `SecureVoiceBank-Backend/.env` an
 2. **Scam-Risk Analysis:** Configured cloud LLM (`GROQ` or `GEMINI`, prompt-injection hardened) → Deterministic negation-aware **Local Security Rules** (`ai/local_rules.py`) with a visible provider-warning banner on key error, timeout, HTTP 429, or malformed JSON.
 
 ## Running Locally / Over SSH
+
+### Start from any checkout
+
+In one terminal at the repository root, activate the backend environment and start Uvicorn from the backend directory so the local Python imports resolve.
+
+```sh
+. .venv/bin/activate
+cd SecureVoiceBank-Backend
+python -m uvicorn main:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal at the repository root, run `npm --prefix SecureVoiceBank-Demo run dev`. Stop each process with Ctrl+C.
+
+### Managed Linux host
+
+The helper below hardcodes the checkout and Conda paths on the verified host. Use the manual commands above on other machines.
+
 ```bash
 # Start both backend (127.0.0.1:8000) and frontend (127.0.0.1:5173)
 /home/user3/SecureVoiceBank-AI/start_securevoicebank.sh start
@@ -128,9 +145,10 @@ Copy `SecureVoiceBank-Backend/.env.example` to `SecureVoiceBank-Backend/.env` an
 /home/user3/SecureVoiceBank-AI/start_securevoicebank.sh stop
 ```
 
-To access from your local browser over SSH:
+For remote development, run this on your local machine with your SSH username and host. Keep the tunnel open while using the UI.
+
 ```bash
-ssh -L 5173:127.0.0.1:5173 -L 8000:127.0.0.1:8000 user3@10.10.180.5
+ssh -L 5173:127.0.0.1:5173 -L 8000:127.0.0.1:8000 your-user@your-host
 ```
 Then open `http://localhost:5173`.
 
