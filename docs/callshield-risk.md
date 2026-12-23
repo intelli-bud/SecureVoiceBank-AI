@@ -36,3 +36,9 @@ The manager computes a local result before asking the cloud provider. If local r
 The manager checks for a protective reminder after comparing risk levels. If `legit_warning_detected` is true and the current level is CRITICAL, it changes the level to LOW, caps the score at 15 and replaces the reasons and recommendation.
 
 The flag requires a matching reminder and no detected credential demand. Other indicators, including urgency, can still be present.
+
+## Interpret provider diagnostics
+
+`latency_ms` starts after local scoring. A short fallback time can mean that no provider was available when analysis began. Check `provider_error` alongside the timing to distinguish initialization failures from errors during a request.
+
+For caught provider exceptions, the manager replaces exact occurrences of configured Groq, Gemini and Deepgram key values with `[REDACTED]` and limits the message to 180 characters. Review other details before sharing logs.
