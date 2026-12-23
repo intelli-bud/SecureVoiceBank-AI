@@ -12,6 +12,10 @@ def get_voice_logger() -> logging.Logger:
     Return the structured diagnostic logger for SecureVoiceBank voice authenticity
     detection (audio preprocessing, VAD/windowing, DF-Arena 1B inference,
     temporal aggregation, and error telemetry).
+
+    Calls reuse the named logger and refresh its level from SVB_LOG_LEVEL
+    (default INFO). A logger without handlers gets one stream handler with
+    propagation disabled to avoid duplicate output from the root logger.
     """
     logger = logging.getLogger(_LOGGER_NAME)
     if not logger.handlers:
@@ -31,7 +35,12 @@ def get_voice_logger() -> logging.Logger:
 
 
 def log_diagnostic(event: str, level: int = logging.INFO, **fields: Any) -> None:
-    """Emit a single-line structured JSON diagnostic record."""
+    """Log an event and keyword fields at the supplied logging level.
+
+    The message uses compact JSON with a plain-text fallback if encoding
+    fails. Fields are logged without redaction. Pass counts or durations
+    instead of raw transcripts, audio or credentials.
+    """
     logger = get_voice_logger()
     payload = {"event": event, **fields}
     try:
