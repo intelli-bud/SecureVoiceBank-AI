@@ -201,6 +201,16 @@ cd /home/user3/SecureVoiceBank-AI/SecureVoiceBank-Demo && npm run build
 /home/user3/SecureVoiceBank-AI/.venv/bin/python /home/user3/SecureVoiceBank-AI/tests/test_f3_3min_call.py
 ```
 
+## Troubleshooting local runs
+
+| Symptom | First check |
+| --- | --- |
+| Uvicorn cannot import `api` or `models` | Start in `SecureVoiceBank-Backend/` and check the active interpreter with `python -c "import sys; print(sys.executable)"`. |
+| Vite exits because port 5173 is busy | Stop the conflicting server or run `VITE_PORT=5175 npm run dev` in the frontend directory. Browser scripts assume 5173. |
+| The UI opens but API calls fail | Compare `/api/health` on ports 8000 and 5173. If only the latter fails, check the Vite proxy target. |
+| Live features fail behind a reverse proxy | Check that the proxy forwards WebSocket upgrades for `/ws/`, including `/ws/detect`. |
+| npm reports `ENOSPC` | Check free space on the drives holding the checkout and npm cache (`npm config get cache`) before retrying. |
+
 ## Evaluating on Your Own Real Recordings (`run_eval.sh`)
 Place at least 5 labeled recordings each in:
 - `demo_samples/custom/real_human/` (genuine human speech — include continuous and natural-pause clips)
