@@ -33,3 +33,7 @@ Send `{"type":"ping"}` for a `pong` carrying `model_status`. To report WebRTC me
 ## Recover after a track change
 
 Send `{"type":"reset","reason":"track_replaced"}` to clear buffered audio. The handler waits for any active inference task before resetting, so acknowledgment can be delayed. Look for `reset_ack` with the reason, collecting state and updated diagnostics.
+
+## Finish streaming
+
+Send `{"type":"end"}` and keep the socket open for `final`. The handler waits for pending inference, finalizes the session and sends `session_summary` and `cleaned` before leaving its receive loop. Match the result to the stream using `session_id` and `source_mode`.
