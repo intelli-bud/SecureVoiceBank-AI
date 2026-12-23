@@ -47,6 +47,13 @@ The setup examples use a POSIX shell and start at the repository root.
 
 ### Backend environment
 
+Choose one requirements file before installing. Both pin the same Python package versions apart from the PyTorch build identifiers.
+
+- `requirements-linux.txt` pins `torch` and `torchaudio` to `2.11.0`. The package index and platform determine the available builds.
+- `requirements.txt` explicitly requests `2.11.0+cu128` for both packages. Use this file with an index that supplies those CUDA 12.8 wheels. If pip cannot find them, check the selected index and Python version.
+
+To inspect the installed build, run `python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"`.
+
 Create a virtual environment at the repository root. These commands use the Linux requirements file.
 
 ```sh
