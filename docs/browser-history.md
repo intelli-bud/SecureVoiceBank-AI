@@ -21,3 +21,7 @@ Both helpers read `securevoicebank_settings`. Only the JSON boolean `false` disa
 ## Diagnose stale views
 
 [History](../SecureVoiceBank-Demo/src/pages/History.jsx) and [Analytics](../SecureVoiceBank-Demo/src/pages/Analytics.jsx) load records on mount and listen for `securevoicebank-history-updated` on `window`. The save and clear helpers dispatch this event. Writing directly to local storage bypasses the notification, so a mounted view can keep showing its previous data.
+
+## Interpret the AI detection rate
+
+Analytics divides the number of records with verdict `AI` by the total record count and multiplies by 100. For example, two `AI`, one `GENUINE` and one `UNCERTAIN` record produce a 50% detection rate. The uncertain record stays in the denominator. An empty history yields 0%.
