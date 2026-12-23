@@ -7,3 +7,9 @@
 ## Recover older entries
 
 [The storage helper](../SecureVoiceBank-Demo/src/utils/storage.js) consults `vigil_detection_history` only when the current key is absent. Even an empty string in the current key takes precedence. When the helper finds a legacy value, it tries to copy and verify it. A migration warning can appear even while the page still displays the legacy data.
+
+## Check preferences for missing results
+
+The live microphone and VoIP components check `autoSaveHistory` before saving. The History page checks `showConfidence` when rendering confidence details. Hiding confidence leaves saved entries intact.
+
+Both helpers read `securevoicebank_settings`. Only the JSON boolean `false` disables the corresponding option. Missing or unreadable settings leave both enabled.
