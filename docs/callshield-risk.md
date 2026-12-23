@@ -26,3 +26,7 @@ An institutional reference adds 20 alongside a credential request, urgency or a 
 ## Investigate a missed credential request
 
 The credential check splits the transcript at periods, exclamation marks, question marks, newlines and semicolons. It skips an entire segment if it matches a protective reminder such as "Never share your OTP." A separate request in the same segment can therefore go undetected. When reviewing a transcript, check where the transcription engine placed punctuation.
+
+## Compare local and cloud findings
+
+The manager computes a local result before asking the cloud provider. If local rules detect an attempt to manipulate scoring, assign HIGH or CRITICAL and outrank the cloud level, the manager adopts the local level and recommendation. It keeps the higher score and appends any missing local reasons. This adjustment can occur with `fallback_used` set to `false`.
