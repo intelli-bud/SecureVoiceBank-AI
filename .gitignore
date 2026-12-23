@@ -18,6 +18,9 @@ vosk-model*/
 *.safetensors
 *.bin
 
+# Private recordings
+data/
+
 # Test fixtures and generated audio
 tests/audio/
 demo_samples/
@@ -34,6 +37,8 @@ SecureVoiceBank-Demo/dist/
 node_modules/
 
 # Temporary files
+*.swp
+*.swo
 *.bak
 *.tmp
 
