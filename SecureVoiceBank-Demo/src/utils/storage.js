@@ -7,6 +7,14 @@ const LEGACY_STORAGE_KEYS = {
     securevoicebank_settings: "vigil_settings",
 };
 
+/**
+ * Read the current key first, including an explicitly stored empty string.
+ * A legacy value is copied on demand and remains readable if the copy fails
+ * or cannot be verified. The original key survives until explicit removal.
+ * @param {string} key Current application key.
+ * @param {Storage} [storage] Defaults to local storage.
+ * @returns {string|null} Stored value, or null if neither key exists.
+ */
 export function getStorageItem(key, storage = window.localStorage) {
     const currentValue = storage.getItem(key);
 
@@ -50,6 +58,11 @@ export function setStorageItem(key, value, storage = window.localStorage) {
     storage.setItem(key, value);
 }
 
+/**
+ * Remove both names so the next read cannot restore a deleted legacy value.
+ * @param {string} key Current application key.
+ * @param {Storage} [storage] Use the same store as the corresponding read.
+ */
 export function removeStorageItem(key, storage = window.localStorage) {
     storage.removeItem(key);
 
