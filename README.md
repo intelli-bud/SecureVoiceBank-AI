@@ -115,6 +115,19 @@ Copy `SecureVoiceBank-Backend/.env.example` to `SecureVoiceBank-Backend/.env` an
 1. **Speech-to-Text (STT):** Deepgram Nova-3 (`wss`, keepalive + automatic mid-call reconnect) → Local offline **Vosk** (`vosk-model-small-en-us-0.15`) with a visible degraded-mode banner in the UI.
 2. **Scam-Risk Analysis:** Configured cloud LLM (`GROQ` or `GEMINI`, prompt-injection hardened) → Deterministic negation-aware **Local Security Rules** (`ai/local_rules.py`) with a visible provider-warning banner on key error, timeout, HTTP 429, or malformed JSON.
 
+## Frontend connections
+
+With the default dev server, leave both browser base URLs unset. The browser sends HTTP requests to the current origin and opens WebSockets on the same host and port, using `wss` on HTTPS pages.
+
+| Variable | Where to set it | Effect |
+| --- | --- | --- |
+| `VITE_BACKEND_URL` | Shell running Vite | Changes the dev proxy target for both `/api` and `/ws`. Supply an HTTP(S) origin. |
+| `VITE_PORT` | Shell running Vite | Changes the dev server port from 5173. |
+| `VITE_API_BASE_URL` | Frontend build or dev environment | Sets the browser HTTP base, e.g. `https://api.example.org`. |
+| `VITE_WS_BASE_URL` | Frontend build or dev environment | Sets the browser socket base, e.g. `wss://api.example.org`. |
+
+The two browser overrides are independent. Omit the route prefixes because callers already supply them. Restart Vite or rebuild after changes. Keep secrets out of all `VITE_` values.
+
 ## Running Locally / Over SSH
 
 ### Start from any checkout
