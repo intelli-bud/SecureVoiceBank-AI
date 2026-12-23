@@ -37,3 +37,7 @@ The first turn can trigger analysis immediately. During normal operation the han
 ## Display risk and provider status
 
 In a `scam-analysis` event, read `risk_level`, `risk_score`, `reasons` and `recommendation` from `analysis`. Read `provider`, `fallback_used`, `provider_warning` and `latency_ms` from the outer event. A provider initialization failure can produce a `provider-warning` announcing local rules. A `scam-analysis-error` carries a message without a risk score.
+
+## Check transcript logging before a call
+
+With `LOG_TRANSCRIPTS` unset, the final transcript log line reports the engine and character count. Enabling it prints the trimmed final text. This flag controls that log line only. Transcript events still carry text to the client and completed turns still feed risk analysis.
