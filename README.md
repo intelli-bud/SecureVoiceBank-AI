@@ -45,6 +45,19 @@ ffmpeg -version
 
 The setup examples use a POSIX shell and start at the repository root.
 
+### Backend environment
+
+Create a virtual environment at the repository root. These commands use the Linux requirements file.
+
+```sh
+python3.11 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r SecureVoiceBank-Backend/requirements-linux.txt
+python -m pip check
+```
+
+Reactivate the environment with `. .venv/bin/activate` in each new backend shell. Follow the configuration section below before starting the service. On Windows, use `py -3.11 -m venv .venv` and activate with `.\.venv\Scripts\Activate.ps1` in PowerShell.
+
 ## Verified Environment (`miphi-AITPC-1`)
 - **OS:** Ubuntu 22.04 LTS (`Linux 6.8.0-138-generic x86_64`)
 - **GPU:** 2 × NVIDIA RTX 4000 Ada Generation (19.55 GB VRAM each); DF-Arena 1B runs on `cuda:0` (`torch 2.11.0+cu128`, CUDA `12.8`, ~4.54 GB peak VRAM).
