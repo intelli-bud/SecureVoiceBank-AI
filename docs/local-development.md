@@ -17,3 +17,7 @@ npm run dev
 ## Find the browser URL
 
 Open `http://127.0.0.1:5173` for the default setup. [Vite](../SecureVoiceBank-Demo/vite.config.js) uses strict port selection by default, so a busy port stops startup. Setting `VITE_PORT` supplies a preferred port and disables strict selection. Check the URL printed by Vite in that case.
+
+## Point the proxy at another backend
+
+If Uvicorn runs on port 9000, set `VITE_BACKEND_URL=http://127.0.0.1:9000` when starting Vite. Use the server origin without `/api`. Vite forwards `/api` to that origin and derives the `/ws` target by replacing the leading `http` with `ws`.
