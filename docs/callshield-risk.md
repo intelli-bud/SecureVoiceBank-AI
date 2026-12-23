@@ -16,3 +16,9 @@ The [local analyzer](../SecureVoiceBank-Backend/ai/local_rules.py) limits its po
 | 25-54 | MEDIUM |
 | 55-79 | HIGH |
 | 80-100 | CRITICAL |
+
+## Trace the points behind a result
+
+Each category contributes once per analysis, even when several phrases match it. Credential requests add 55 points, transfers or remote access add 45, urgency adds 22 and attempts to manipulate scoring add 25.
+
+An institutional reference adds 20 alongside a credential request, urgency or a transfer or remote access request. For example, urgency and a credential request total 77 (HIGH). Adding a bank impersonation match brings the total to 97 (CRITICAL).
