@@ -16,7 +16,11 @@ class AIProvider(ABC):
         conversation: str,
     ) -> dict[str, Any]:
         """
-        Analyze a conversation and return a structured
-        risk assessment.
+        Assess the supplied transcript and return the provider's risk fields.
+
+        The manager expects risk_level (LOW, MEDIUM, HIGH or CRITICAL),
+        risk_score (0 to 100), reasons (a list of strings) and recommendation
+        (text). Raise on request or validation failure so the manager can
+        report the error and supply its local assessment.
         """
         raise NotImplementedError

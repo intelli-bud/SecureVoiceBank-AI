@@ -59,7 +59,7 @@ function Sidebar({ currentPage, onNavigate, isOpen }) {
             </div>
 
 
-            <div className="nav-section">
+            <nav className="nav-section" aria-label="Monitoring">
 
                 <div className="nav-title">
                     MONITORING
@@ -90,7 +90,7 @@ function Sidebar({ currentPage, onNavigate, isOpen }) {
 
                 })}
 
-            </div>
+            </nav>
 
 
             <div className="sidebar-bottom">

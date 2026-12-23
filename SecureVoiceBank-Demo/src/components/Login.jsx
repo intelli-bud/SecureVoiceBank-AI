@@ -200,6 +200,7 @@ function Login({ onLogin, onCreateAccount }) {
                                     <button
                                         type="button"
                                         className="login-password-toggle"
+                                        aria-label={showPassword ? "Hide password" : "Show password"}
                                         onClick={() =>
                                             setShowPassword((value) => !value)
                                         }
