@@ -13,3 +13,7 @@
 The live microphone and VoIP components check `autoSaveHistory` before saving. The History page checks `showConfidence` when rendering confidence details. Hiding confidence leaves saved entries intact.
 
 Both helpers read `securevoicebank_settings`. Only the JSON boolean `false` disables the corresponding option. Missing or unreadable settings leave both enabled.
+
+## Add an entry from a component
+
+`saveHistory(entry)` prepends the new record, so insertion order determines which entry comes first. It supplies a millisecond ID and an ISO timestamp before spreading the caller's fields. Omit `id` and `timestamp` to keep those defaults. The helper returns the new entry on success and `null` on a caught error.
