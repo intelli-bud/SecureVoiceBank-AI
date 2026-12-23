@@ -25,3 +25,7 @@ The server forwards `offer`, `answer` and `ice-candidate` JSON messages to the o
 On [WS /ws/callshield](../SecureVoiceBank-Backend/api/callshield.py), send `{"type":"config","sample_rate":48000}` with the actual input rate before sending audio. The handler ignores audio while there is no transcriber.
 
 Send raw signed 16-bit little-endian PCM. Omit the [detection socket header](detection-socket.md#encode-a-frame). CallShield converts the stream to 16 kHz and passes through audio already at that rate. Text and binary messages each have a 1 MiB limit.
+
+## Render transcript events
+
+Use `is_final` to distinguish a temporary caption from a completed turn. Each `transcript` event includes `text`, `stt_engine` and a server timestamp in milliseconds. Only final text that remains nonempty after trimming enters the conversation for risk analysis.
