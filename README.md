@@ -2,6 +2,17 @@
 
 Real-time synthetic/cloned voice detection and live VoIP social-engineering defense platform.
 
+## Repository map
+
+| Path | Responsibility |
+| --- | --- |
+| `SecureVoiceBank-Backend/main.py` | FastAPI entry point, health checks and route registration |
+| `SecureVoiceBank-Backend/api/` | HTTP uploads, live sessions, streaming detection, signaling and CallShield sockets |
+| `SecureVoiceBank-Backend/audio/` and `models/` | Audio preparation and shared model inference |
+| `SecureVoiceBank-Backend/callshield/` and `ai/` | Speech transcription, conversation analysis and local fallback rules |
+| `SecureVoiceBank-Demo/src/` | React pages, monitoring components and browser utilities |
+| `tests/` and `tools/` | Regression tests, browser scenarios and evaluation scripts |
+
 ## Verified Features
 - **F1 — Audio File Upload Analysis (`POST /api/detect`)**: Supports WAV, MP3, M4A, FLAC, OGG, and AAC (up to 20 MB). Runs Silero VAD + DF-Arena 1B (`Speech-Arena-2025/DF_Arena_1B_V_1`) in non-overlapping 4.04s windows, returning mean & peak AI probability, per-window timeline, and auto-saved browser History & Analytics.
 - **F2 — Live Microphone Analysis (`POST /api/live-detect`, `POST /api/live-detect/end`)**: Captures raw PCM audio via `AudioWorklet` in 4-second chunks (`echoCancellation`/`noiseSuppression`/`autoGainControl` requested `false`, with a visible warning banner if browser audio processing falls back on). Uses the same shared `decode_and_prepare_audio()` pipeline as upload. By default (`SVB_LIVE_WINDOW_MODE=accumulate`), the backend maintains a bounded per-session rolling PCM buffer (`~16 s`), runs Silero VAD over the rolling buffer to avoid chunk-edge cuts, and scores full contiguous 64,600-sample (4.04 s) speech windows with **zero** zero-padding. Displays `"Collecting speech... X.X / 4.0 s"` until a full window is gathered, smooths displayed verdicts with a rolling median (`N=3`), renders an `"UNCERTAIN"` state (`35%–55%`), and saves one session History entry on stop.
