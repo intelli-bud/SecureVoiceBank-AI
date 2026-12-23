@@ -21,3 +21,7 @@ Open `http://127.0.0.1:5173` for the default setup. [Vite](../SecureVoiceBank-De
 ## Point the proxy at another backend
 
 If Uvicorn runs on port 9000, set `VITE_BACKEND_URL=http://127.0.0.1:9000` when starting Vite. Use the server origin without `/api`. Vite forwards `/api` to that origin and derives the `/ws` target by replacing the leading `http` with `ws`.
+
+## Check model availability
+
+Open `/api/health` through Vite and compare it with `http://127.0.0.1:8000/api/health` to isolate proxy issues. Read the JSON body even when the request succeeds. The [health handler](../SecureVoiceBank-Backend/main.py) returns `status: unavailable` when `model_status` is `UNAVAILABLE`, while `/` still reports `status: running`.
