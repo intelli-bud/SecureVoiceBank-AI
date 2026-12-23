@@ -32,6 +32,19 @@ Real-time synthetic/cloned voice detection and live VoIP social-engineering defe
 - **Frontend (React 19 + Vite):** `http://127.0.0.1:5173`
   - Vite proxies `/api` → `http://127.0.0.1:8000` and `/ws` → `ws://127.0.0.1:8000` (configured in `SecureVoiceBank-Demo/vite.config.js`).
 
+## Local setup
+
+Use Python 3.11 for the backend. The locked Vite release requires Node.js `^20.19.0 || >=22.12.0` with npm. Install FFmpeg on the backend host and check that the same shell you use to start the server can find it.
+
+```sh
+python3.11 --version
+node --version
+npm --version
+ffmpeg -version
+```
+
+The setup examples use a POSIX shell and start at the repository root.
+
 ## Verified Environment (`miphi-AITPC-1`)
 - **OS:** Ubuntu 22.04 LTS (`Linux 6.8.0-138-generic x86_64`)
 - **GPU:** 2 × NVIDIA RTX 4000 Ada Generation (19.55 GB VRAM each); DF-Arena 1B runs on `cuda:0` (`torch 2.11.0+cu128`, CUDA `12.8`, ~4.54 GB peak VRAM).
