@@ -65,6 +65,18 @@ python -m pip check
 
 Reactivate the environment with `. .venv/bin/activate` in each new backend shell. Follow the configuration section below before starting the service. On Windows, use `py -3.11 -m venv .venv` and activate with `.\.venv\Scripts\Activate.ps1` in PowerShell.
 
+### Frontend dependencies
+
+Install from the committed npm lockfile and verify the production build.
+
+```sh
+cd SecureVoiceBank-Demo
+npm ci
+npm run build
+```
+
+The build writes to `SecureVoiceBank-Demo/dist/`. Run `npm run dev` in the same directory for development. Vite serves the UI at `http://127.0.0.1:5173` and forwards backend requests while you edit.
+
 ## Verified Environment (`miphi-AITPC-1`)
 - **OS:** Ubuntu 22.04 LTS (`Linux 6.8.0-138-generic x86_64`)
 - **GPU:** 2 × NVIDIA RTX 4000 Ada Generation (19.55 GB VRAM each); DF-Arena 1B runs on `cuda:0` (`torch 2.11.0+cu128`, CUDA `12.8`, ~4.54 GB peak VRAM).
