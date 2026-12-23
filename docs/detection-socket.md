@@ -25,3 +25,7 @@ For a `type: error` reply, read `message` and check the frame in this order.
 2. Subtract 12 from the message length. The remainder must be positive and divisible by four.
 3. Check the rate in the header against the inclusive range 8,000 to 192,000 Hz.
 4. Divide the payload byte count by four and then by the rate. Split frames longer than 12 seconds.
+
+## Inspect a running stream
+
+Send `{"type":"ping"}` for a `pong` carrying `model_status`. To report WebRTC measurements, send a `stats` message such as `{"type":"stats","jitter_ms":2.1,"packets_lost":0}`. The server returns the updated statistics under `webrtc_stats` in `stats_ack`.
