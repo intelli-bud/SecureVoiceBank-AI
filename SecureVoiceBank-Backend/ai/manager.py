@@ -30,6 +30,11 @@ class AIManager:
     """
     Central manager for CallShield AI providers with deterministic
     local-rules fallback and prompt-injection safety enforcement.
+
+    SCAM_AI_PROVIDER selects one cloud provider. When unset, a Groq key
+    selects Groq and otherwise the manager tries Gemini. Initialization
+    failures are retained for later reports. There is no second cloud retry
+    through a different provider.
     """
 
     def __init__(self):
@@ -76,8 +81,11 @@ class AIManager:
         simulate_error: str | None = None,
     ) -> dict[str, Any]:
         """
-        Analyze a conversation using the configured cloud provider with
-        automatic local-rules fallback on any provider error.
+        Compute local findings before requesting the cloud assessment.
+
+        The local result supports both the prompt-injection guard on success
+        and the fallback response on failure. Reported latency starts after
+        local analysis and excludes provider initialization.
         """
         local_result = analyze_with_local_rules(conversation)
         t0 = time.perf_counter()

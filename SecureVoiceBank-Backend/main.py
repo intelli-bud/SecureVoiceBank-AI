@@ -1,3 +1,10 @@
+"""Wire the HTTP and WebSocket routes to the process-wide inference service.
+
+Importing models.shared initializes the service once per Python process.
+Each Uvicorn worker therefore has its own service, model state and live
+session count. Health checks describe the worker handling the request.
+"""
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
