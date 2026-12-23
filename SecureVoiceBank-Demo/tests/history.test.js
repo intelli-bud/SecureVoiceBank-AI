@@ -12,7 +12,13 @@ const hooks = registerHooks({
         return nextResolve(specifier, context);
     },
 });
-const { clearHistory, getHistory, saveHistory } = await import(historyUrl);
+const {
+    clearHistory,
+    getHistory,
+    isConfidenceVisible,
+    isHistoryAutoSaveEnabled,
+    saveHistory,
+} = await import(historyUrl);
 hooks.deregister();
 
 const historyKey = "securevoicebank_detection_history";
@@ -62,4 +68,26 @@ test("listeners see newest-first history immediately after each save and clear",
     clearHistory();
     assert.deepEqual(snapshots, [[first], [second, first], []]);
     assert.equal(browser.localStorage.getItem(historyKey), null);
+});
+
+test("only explicit false disables each preference independently", (t) => {
+    const { localStorage } = installWindow(t);
+    const settingsKey = "securevoicebank_settings";
+    const read = () => [isHistoryAutoSaveEnabled(), isConfidenceVisible()];
+
+    assert.deepEqual(read(), [true, true]);
+    localStorage.setItem(settingsKey, JSON.stringify({ autoSaveHistory: false }));
+    assert.deepEqual(read(), [false, true]);
+    localStorage.setItem(settingsKey, JSON.stringify({ showConfidence: false }));
+    assert.deepEqual(read(), [true, false]);
+    localStorage.setItem(settingsKey, JSON.stringify({ autoSaveHistory: 0, showConfidence: null }));
+    assert.deepEqual(read(), [true, true]);
+});
+
+test("unreadable settings preserve both enabled defaults", (t) => {
+    const { localStorage } = installWindow(t);
+    t.mock.method(console, "error", () => {});
+    localStorage.setItem("securevoicebank_settings", "{");
+    assert.equal(isHistoryAutoSaveEnabled(), true);
+    assert.equal(isConfidenceVisible(), true);
 });
